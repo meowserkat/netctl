@@ -58,6 +58,12 @@ pub fn router(state: AppState) -> Router {
         .route("/devices/{name}/poll", post(poll))
         .route("/devices/{name}/series", get(series))
         .route("/devices/{name}/port", get(port_series))
+        .route("/devices/{name}/traffic", get(traffic))
+        .route("/devices/{name}/availability", get(availability))
+        .route("/devices/{name}/sensor", get(sensor_series))
+        .route("/devices/{name}/sparks", get(sparks))
+        .route("/ports", get(all_ports))
+        .route("/alerts", get(alerts))
         .route("/devices/{name}/actions", post(action))
         .route("/devices/{name}/backups", get(device_backups).post(backup_now))
         .route("/backups", get(all_backups))
@@ -167,6 +173,8 @@ async fn summary(State(st): State<AppState>) -> Res {
         "devices": st.engine.names().len(), "up": up, "down": down, "pending": pending,
         "ports": ports, "ports_up": ports_up, "managed": managed, "managed_online": managed_on,
         "clients": clients, "version": env!("CARGO_PKG_VERSION"),
+        "alerts_critical": active_alerts(&st)?.iter().filter(|a| a.severity == "critical").count(),
+        "alerts_warning": active_alerts(&st)?.iter().filter(|a| a.severity != "critical").count(),
         "events": st.engine.store.events(None, 15)?,
     }))
 }
@@ -186,9 +194,8 @@ async fn device(State(st): State<AppState>, Path(name): Path<String>) -> Res {
             .iter()
             .map(|i| {
                 let mut v = serde_json::to_value(i).unwrap();
-                if let Some((a, b)) = rates.get(&i.name) {
-                    v["in_bps"] = json!(a);
-                    v["out_bps"] = json!(b);
+                if let Some(r) = rates.get(&i.name) {
+                    put_rates(&mut v, r);
                 }
                 v
             })
@@ -199,7 +206,25 @@ async fn device(State(st): State<AppState>, Path(name): Path<String>) -> Res {
         row["client_list"] = json!(snap.clients);
         row["firewall_rules"] = json!(snap.firewall_rules);
         row["sources"] = json!(snap.sources);
+        row["processors"] = json!(snap.processors);
+        row["mempools"] = json!(snap.mempools);
+        row["storage"] = json!(snap.storage);
+        row["sensors"] = json!(snap
+            .sensors
+            .iter()
+            .map(|x| {
+                let mut v = serde_json::to_value(x).unwrap();
+                v["key"] = json!(crate::store::sensor_key(x));
+                v
+            })
+            .collect::<Vec<_>>());
+        row["vlans"] = json!(snap.vlans);
+        row["inventory"] = json!(snap.inventory);
+        row["arp"] = json!(snap.arp);
+        row["poe"] = json!(snap.poe);
     }
+    row["first_seen"] = json!(st.engine.store.first_seen(&name)?);
+    row["alerts"] = json!(st.engine.store.alerts(Some(&name))?);
     row["backup_policy"] = json!({
         "enabled": st.engine.backup_policy(&name).enabled,
         "interval_hours": st.engine.backup_policy(&name).interval_hours,
@@ -265,21 +290,132 @@ async fn poll(State(st): State<AppState>, Path(name): Path<String>) -> Res {
 #[derive(Deserialize)]
 struct RangeQ {
     hours: Option<i64>,
+    /// Unix seconds; `from`/`to` override `hours`.
+    from: Option<i64>,
+    to: Option<i64>,
     #[serde(rename = "if")]
     ifname: Option<String>,
+    key: Option<String>,
+    days: Option<i64>,
+}
+
+impl RangeQ {
+    fn range(&self) -> (i64, i64) {
+        let to = self.to.unwrap_or_else(now).min(now() + 60);
+        let from = self.from.unwrap_or_else(|| to - self.hours.unwrap_or(24).clamp(1, 24 * 800) * 3600);
+        (from.max(to - 800 * 86400), to.max(from + 60))
+    }
 }
 
 async fn series(State(st): State<AppState>, Path(name): Path<String>, Query(q): Query<RangeQ>) -> Res {
     st.engine.node(&name)?;
-    let since = now() - q.hours.unwrap_or(24).clamp(1, 24 * 400) * 3600;
-    ok(st.engine.store.dev_series(&name, since)?)
+    let (from, to) = q.range();
+    ok(st.engine.store.dev_series(&name, from, to)?)
 }
 
 async fn port_series(State(st): State<AppState>, Path(name): Path<String>, Query(q): Query<RangeQ>) -> Res {
     st.engine.node(&name)?;
-    let ifname = q.ifname.ok_or(ApiError(StatusCode::BAD_REQUEST, "missing ?if=".into()))?;
-    let since = now() - q.hours.unwrap_or(24).clamp(1, 24 * 400) * 3600;
-    ok(st.engine.store.port_rates(&name, &ifname, since)?)
+    let ifname = q.ifname.clone().ok_or(ApiError(StatusCode::BAD_REQUEST, "missing ?if=".into()))?;
+    let (from, to) = q.range();
+    ok(st.engine.store.port_rates(&name, &ifname, from, to)?)
+}
+
+/// Ports that count towards a device's overall traffic: physical and radio interfaces,
+/// not loopbacks, VLAN/virtual interfaces, tunnels or LAGs (their members are counted).
+fn traffic_ports(snap: &crate::model::Snapshot) -> Vec<String> {
+    snap.interfaces
+        .iter()
+        .filter(|i| matches!(i.if_type.as_deref(), None | Some("ethernet" | "wifi" | "ppp" | "other")))
+        .filter(|i| {
+            let n = i.name.to_lowercase();
+            !(n.starts_with("lo") || n.starts_with("vlan") || n.starts_with("null") || n.starts_with("tunnel"))
+        })
+        .map(|i| i.name.clone())
+        .collect()
+}
+
+async fn traffic(State(st): State<AppState>, Path(name): Path<String>, Query(q): Query<RangeQ>) -> Res {
+    st.engine.node(&name)?;
+    let (from, to) = q.range();
+    let ports = st.engine.store.state(&name)?.and_then(|s| s.snapshot).map(|s| traffic_ports(&s)).unwrap_or_default();
+    ok(st.engine.store.traffic(&name, &ports, from, to)?)
+}
+
+async fn availability(State(st): State<AppState>, Path(name): Path<String>, Query(q): Query<RangeQ>) -> Res {
+    st.engine.node(&name)?;
+    ok(st.engine.store.availability(&name, q.days.unwrap_or(90).clamp(1, 730))?)
+}
+
+async fn sensor_series(State(st): State<AppState>, Path(name): Path<String>, Query(q): Query<RangeQ>) -> Res {
+    st.engine.node(&name)?;
+    let key = q.key.clone().ok_or(ApiError(StatusCode::BAD_REQUEST, "missing ?key=".into()))?;
+    let (from, to) = q.range();
+    ok(st.engine.store.sensor_series(&name, &key, from, to, crate::store::MAX_POINTS)?)
+}
+
+/// Small 24-hour series for header sparklines and the health list, in one request.
+async fn sparks(State(st): State<AppState>, Path(name): Path<String>, Query(q): Query<RangeQ>) -> Res {
+    st.engine.node(&name)?;
+    let (from, to) = q.range();
+    let store = &st.engine.store;
+    let dev = store.dev_series(&name, from, to)?;
+    let snap = store.state(&name)?.and_then(|s| s.snapshot);
+    let ports = snap.as_ref().map(traffic_ports).unwrap_or_default();
+    let thin = |v: Vec<(i64, f64)>| -> Vec<(i64, f64)> {
+        let step = v.len().div_ceil(60).max(1);
+        v.chunks(step).map(|c| (c[c.len() - 1].0, c.iter().map(|p| p.1).sum::<f64>() / c.len() as f64)).collect()
+    };
+    let traffic: Vec<(i64, f64)> = store.traffic(&name, &ports, from, to)?.into_iter().map(|p| (p.ts, p.in_bps + p.out_bps)).collect();
+    let mut sensors = BTreeMap::new();
+    for x in snap.as_ref().map(|s| &s.sensors[..]).unwrap_or_default() {
+        if x.value.is_some() {
+            let k = crate::store::sensor_key(x);
+            let v: Vec<(i64, f64)> = store.sensor_series(&name, &k, from, to, 60)?.into_iter().map(|p| (p.ts, p.v)).collect();
+            sensors.insert(k, v);
+        }
+    }
+    ok(json!({
+        "cpu": thin(dev.iter().filter_map(|p| p.cpu.map(|v| (p.ts, v))).collect()),
+        "mem": thin(dev.iter().filter_map(|p| p.mem.map(|v| (p.ts, v))).collect()),
+        "traffic": thin(traffic),
+        "sensors": sensors,
+    }))
+}
+
+/// Every port of every device, with current rates (the global Ports page).
+async fn all_ports(State(st): State<AppState>) -> Res {
+    let mut out = Vec::new();
+    for name in st.engine.names() {
+        let Some(snap) = st.engine.store.state(&name)?.and_then(|s| s.snapshot) else { continue };
+        let rates = st.engine.store.current_rates(&name)?;
+        for i in &snap.interfaces {
+            let mut v = serde_json::to_value(i).unwrap();
+            v["device"] = json!(name);
+            if let Some(r) = rates.get(&i.name) {
+                put_rates(&mut v, r);
+            }
+            out.push(v);
+        }
+    }
+    ok(out)
+}
+
+fn put_rates(v: &mut Value, r: &crate::store::RatePoint) {
+    v["in_bps"] = json!(r.in_bps);
+    v["out_bps"] = json!(r.out_bps);
+    v["in_pps"] = json!(r.in_pps);
+    v["out_pps"] = json!(r.out_pps);
+    v["in_err_rate"] = json!(r.in_err);
+    v["out_err_rate"] = json!(r.out_err);
+}
+
+fn active_alerts(st: &AppState) -> anyhow::Result<Vec<crate::store::ActiveAlert>> {
+    let names: std::collections::BTreeSet<String> = st.engine.names().into_iter().collect();
+    Ok(st.engine.store.alerts(None)?.into_iter().filter(|a| names.contains(&a.device)).collect())
+}
+
+async fn alerts(State(st): State<AppState>) -> Res {
+    ok(active_alerts(&st)?)
 }
 
 async fn action(State(st): State<AppState>, Path(name): Path<String>, Json(a): Json<Action>) -> Res {

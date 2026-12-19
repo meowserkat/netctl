@@ -1,5 +1,6 @@
 //! netctl: multi-vendor network controller and monitor.
 
+mod alerts;
 mod config;
 mod crypto;
 mod secrets;

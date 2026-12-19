@@ -10,7 +10,8 @@ listen = "0.0.0.0:8080"          # put it behind a TLS reverse proxy if you expo
 data_dir = "./data"               # SQLite database, SSH host-key pins
 poll_interval_secs = 300
 poll_concurrency = 16
-retention_days = 30               # graphs and events
+retention_days = 30               # raw per-poll samples and events
+history_days = 730                # hourly rollups: graphs up to 2 years, availability
 api_token_env = "NETCTL_TOKEN"    # the dashboard/API token is read from this variable
 
 # Scheduled configuration backups. Each device can override with [device.backup].

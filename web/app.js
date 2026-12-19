@@ -71,6 +71,21 @@ const fmtUptime = (sec) => {
   const d = Math.floor(sec / 86400), hh = Math.floor((sec % 86400) / 3600), m = Math.floor((sec % 3600) / 60);
   return d ? `${d}d ${hh}h` : hh ? `${hh}h ${m}m` : `${m}m`;
 };
+const fmtBytes = (v) => {
+  if (v == null || isNaN(v)) return "–";
+  const u = ["B", "KB", "MB", "GB", "TB", "PB"];
+  let i = 0;
+  while (Math.abs(v) >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+  return (v >= 100 || i === 0 ? v.toFixed(0) : v.toFixed(1)) + " " + u[i];
+};
+const fmtPps = (v) => {
+  if (v == null || isNaN(v)) return "–";
+  if (v >= 1e6) return (v / 1e6).toFixed(1) + " Mpps";
+  if (v >= 1e3) return (v / 1e3).toFixed(1) + " Kpps";
+  return (v >= 10 ? v.toFixed(0) : v.toFixed(1)) + " pps";
+};
+const fmtNum = (v) => (v == null ? "–" : Number(v).toLocaleString());
+const fmtSensor = (x) => x.value == null ? (x.state || "–") : (Math.round(x.value * 10) / 10) + (x.unit ? (x.unit.length > 2 ? " " : "") + x.unit : "") + (x.state ? ` (${x.state})` : "");
 const fmtSpeed = (m) => (m == null || m === 0 ? "–" : m >= 1000 ? m / 1000 + "G" : m + "M");
 const KIND = {
   cisco_ios: "Cisco IOS", fortigate: "FortiGate", opnsense: "OPNsense", omada: "Omada controller",
@@ -85,7 +100,7 @@ function meter(pct) {
   if (pct == null) return "–";
   const i = h("i");
   i.style.width = Math.max(0, Math.min(100, pct)) + "%";
-  return h("span", {}, h("span", { class: "meter" }, i), fmtPct(pct));
+  return h("span", { class: "nowrap" }, h("span", { class: "meter" }, i), fmtPct(pct));
 }
 
 // ---------------------------------------------------------------- modal
@@ -137,74 +152,90 @@ function showOutput(title, text) {
 
 // ---------------------------------------------------------------- chart
 // Line chart: one y axis, 2px lines, crosshair + tooltip, legend for >= 2 series.
-function lineChart(series, { yFmt = (v) => v, height = 220, yMax = null } = {}) {
-  const wrap = h("div", { class: "chart" });
-  if (series.length > 1) {
+// A series with `neg: true` is drawn below the axis (LibreNMS-style in/out mirror);
+// its values stay positive in labels and the tooltip. Gaps in polling break the line.
+// `range` ({hours} or {from, to}) pins the time axis to the chosen period instead of the data's extent.
+function lineChart(series, { yFmt = (v) => v, height = 220, yMax = null, mini = false, range = null, empty = "No data yet: graphs fill in after two polls" } = {}) {
+  const wrap = h("div", { class: "chart" + (mini ? " mini" : "") });
+  if (series.length > 1 && !mini) {
     wrap.append(h("div", { class: "legend" }, ...series.map((sr) => {
       const sw = h("span", { class: "sw" });
       sw.style.background = `var(${sr.color})`;
-      return h("span", {}, sw, sr.name);
+      return h("span", {}, sw, sr.name + (sr.neg ? " (below axis)" : ""));
     })));
   }
   const svg = s("svg", { height, role: "img", "aria-label": series.map((x) => x.name).join(", ") + " over time" });
   wrap.append(svg);
+  const mirror = series.some((x) => x.neg);
   const draw = () => {
-    const W = Math.max(svg.clientWidth || wrap.clientWidth || 600, 200), H = height;
-    const m = { l: 64, r: 12, t: 10, b: 24 };
+    const W = Math.max(svg.clientWidth || wrap.clientWidth || 600, 120), H = height;
+    const m = mini ? { l: 2, r: 2, t: 4, b: 4 } : { l: 64, r: 12, t: 10, b: 24 };
     svg.replaceChildren();
     const pts = series.flatMap((x) => x.points);
     if (!pts.length) {
-      svg.append(s("text", { x: W / 2, y: H / 2, "text-anchor": "middle", class: "empty" }, "No data yet: graphs fill in after two polls"));
+      svg.append(s("text", { x: W / 2, y: H / 2 + 4, "text-anchor": "middle", class: "empty" }, mini ? "no data" : empty));
       return;
     }
-    const t0 = Math.min(...pts.map((p) => p.t)), t1 = Math.max(...pts.map((p) => p.t));
-    let vmax = yMax ?? Math.max(...pts.map((p) => p.v), 0);
-    if (vmax <= 0) vmax = 1;
-    vmax = niceMax(vmax);
+    let t0 = Infinity, t1 = -Infinity, vmax = 0, lo = 0;
+    for (const p of pts) { if (p.t < t0) t0 = p.t; if (p.t > t1) t1 = p.t; if (p.v > vmax) vmax = p.v; if (p.v < lo) lo = p.v; }
+    if (range) [t0, t1] = rangeBounds(range);
+    vmax = vmax > 0 ? niceMax(yMax ?? vmax) : lo < 0 ? 0 : (yMax ?? 1);
+    // negative readings (e.g. optical dBm) get an axis below zero
+    const vmin = mirror ? -vmax : lo < 0 ? -niceMax(-lo) : 0;
     const x = (t) => m.l + ((t - t0) / Math.max(t1 - t0, 1)) * (W - m.l - m.r);
-    const y = (v) => H - m.b - (v / vmax) * (H - m.t - m.b);
-    for (let i = 0; i <= 4; i++) {
-      const v = (vmax * i) / 4, yy = y(v);
-      svg.append(s("line", { x1: m.l, x2: W - m.r, y1: yy, y2: yy, class: i === 0 ? "baseline" : "gridline" }));
-      svg.append(s("text", { x: m.l - 8, y: yy + 4, "text-anchor": "end", class: "tick" }, yFmt(v)));
-    }
-    const span = t1 - t0, nt = Math.min(6, Math.floor((W - m.l) / 110));
-    for (let i = 0; i <= nt; i++) {
-      const t = t0 + (span * i) / Math.max(nt, 1);
-      const d = new Date(t * 1000);
-      const lbl = span > 2 * 86400 ? d.toLocaleDateString([], { month: "short", day: "numeric" })
-        : span < 900 ? d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })
-        : d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-      svg.append(s("text", { x: x(t), y: H - 6, "text-anchor": i === 0 ? "start" : i === nt ? "end" : "middle", class: "tick" }, lbl));
+    const y = (v) => H - m.b - ((v - vmin) / (vmax - vmin)) * (H - m.t - m.b);
+    const sv = (sr, v) => (sr.neg ? -v : v);
+    if (!mini) {
+      const steps = mirror ? [-1, -0.5, 0, 0.5, 1] : [0, 0.25, 0.5, 0.75, 1];
+      for (const f of steps) {
+        const v = mirror ? vmax * f : vmin + (vmax - vmin) * f, yy = y(v);
+        svg.append(s("line", { x1: m.l, x2: W - m.r, y1: yy, y2: yy, class: Math.abs(v) < 1e-9 ? "baseline" : "gridline" }));
+        svg.append(s("text", { x: m.l - 8, y: yy + 4, "text-anchor": "end", class: "tick" }, yFmt(mirror ? Math.abs(v) : v)));
+      }
+      const span = t1 - t0, nt = Math.min(6, Math.floor((W - m.l) / 110));
+      for (let i = 0; i <= nt; i++) {
+        const t = t0 + (span * i) / Math.max(nt, 1);
+        const d = new Date(t * 1000);
+        const lbl = span > 300 * 86400 ? d.toLocaleDateString([], { year: "numeric", month: "short" })
+          : span > 2 * 86400 ? d.toLocaleDateString([], { month: "short", day: "numeric" })
+          : span < 900 ? d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })
+          : d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+        svg.append(s("text", { x: x(t), y: H - 6, "text-anchor": i === 0 ? "start" : i === nt ? "end" : "middle", class: "tick" }, lbl));
+      }
+    } else {
+      svg.append(s("line", { x1: m.l, x2: W - m.r, y1: y(0), y2: y(0), class: "baseline" }));
     }
     for (const sr of series) {
-      if (!sr.points.length) continue;
-      const d = sr.points.map((p, i) => (i ? "L" : "M") + x(p.t).toFixed(1) + "," + y(p.v).toFixed(1)).join("");
-      if (series.length === 1) {
-        const area = d + `L${x(sr.points[sr.points.length - 1].t)},${y(0)}L${x(sr.points[0].t)},${y(0)}Z`;
-        svg.append(s("path", { d: area, class: "area", fill: `var(${sr.color})` }));
+      for (const run of runs(sr.points)) {
+        const d = run.map((p, i) => (i ? "L" : "M") + x(p.t).toFixed(1) + "," + y(sv(sr, p.v)).toFixed(1)).join("");
+        if (series.length === 1 || mirror) {
+          const area = d + `L${x(run[run.length - 1].t).toFixed(1)},${y(0)}L${x(run[0].t).toFixed(1)},${y(0)}Z`;
+          svg.append(s("path", { d: area, class: "area", fill: `var(${sr.color})` }));
+        }
+        svg.append(s("path", { d, class: "line", stroke: `var(${sr.color})` }));
+        if (run.length === 1) svg.append(s("circle", { cx: x(run[0].t), cy: y(sv(sr, run[0].v)), r: 2, fill: `var(${sr.color})` }));
       }
-      svg.append(s("path", { d, class: "line", stroke: `var(${sr.color})` }));
     }
     // hover layer
     const cross = s("line", { y1: m.t, y2: H - m.b, class: "cross", visibility: "hidden" });
-    const markers = series.map((sr) => s("circle", { r: 4, class: "marker", fill: `var(${sr.color})`, visibility: "hidden" }));
+    const markers = series.map((sr) => s("circle", { r: mini ? 3 : 4, class: "marker", fill: `var(${sr.color})`, visibility: "hidden" }));
     svg.append(cross, ...markers);
-    const hit = s("rect", { x: m.l, y: 0, width: W - m.l - m.r, height: H, fill: "transparent" });
+    const hit = s("rect", { x: m.l, y: 0, width: Math.max(W - m.l - m.r, 1), height: H, fill: "transparent" });
     svg.append(hit);
     const tip = $("#tooltip");
+    const base = series.find((x) => x.points.length)?.points || pts;
     hit.addEventListener("mousemove", (ev) => {
       const rect = svg.getBoundingClientRect();
       const t = t0 + ((ev.clientX - rect.left - m.l) / (W - m.l - m.r)) * (t1 - t0);
       let best = null;
-      for (const p of series[0].points.length ? series[0].points : pts) if (!best || Math.abs(p.t - t) < Math.abs(best.t - t)) best = p;
+      for (const p of base) if (!best || Math.abs(p.t - t) < Math.abs(best.t - t)) best = p;
       if (!best) return;
       cross.setAttribute("x1", x(best.t)); cross.setAttribute("x2", x(best.t)); cross.setAttribute("visibility", "visible");
       tip.replaceChildren(h("div", { class: "muted" }, new Date(best.t * 1000).toLocaleString()));
       series.forEach((sr, i) => {
         const p = sr.points.find((q) => q.t === best.t);
         if (!p) { markers[i].setAttribute("visibility", "hidden"); return; }
-        markers[i].setAttribute("cx", x(p.t)); markers[i].setAttribute("cy", y(p.v)); markers[i].setAttribute("visibility", "visible");
+        markers[i].setAttribute("cx", x(p.t)); markers[i].setAttribute("cy", y(sv(sr, p.v))); markers[i].setAttribute("visibility", "visible");
         const sw = h("span", { class: "sw" });
         sw.style.background = `var(${sr.color})`;
         tip.append(h("div", { class: "row" }, h("span", {}, sw, sr.name), h("strong", {}, yFmt(p.v))));
@@ -223,30 +254,127 @@ function lineChart(series, { yFmt = (v) => v, height = 220, yMax = null } = {}) 
   new ResizeObserver(() => draw()).observe(wrap);
   return wrap;
 }
+// Split a series where the gap between points is much longer than usual (device down, server stopped).
+function runs(points) {
+  if (points.length < 3) return points.length ? [points] : [];
+  const gaps = points.slice(1).map((p, i) => p.t - points[i].t).sort((a, b) => a - b);
+  const med = gaps[Math.floor(gaps.length / 2)] || 1;
+  const out = [[points[0]]];
+  for (let i = 1; i < points.length; i++) {
+    if (points[i].t - points[i - 1].t > med * 3.5) out.push([]);
+    out[out.length - 1].push(points[i]);
+  }
+  return out;
+}
 function niceMax(v) {
   const p = Math.pow(10, Math.floor(Math.log10(v)));
   for (const f of [1, 2, 2.5, 5, 10]) if (f * p >= v) return f * p;
   return 10 * p;
 }
-function rangePicker(current, onChange) {
-  const opts = [[6, "6 h"], [24, "24 h"], [168, "7 d"], [720, "30 d"]];
-  return h("span", { class: "range" }, ...opts.map(([hrs, l]) =>
-    h("button", { class: "small" + (hrs === current ? " active" : ""), type: "button", onclick: () => onChange(hrs) }, l)));
+
+// Time ranges, as in LibreNMS: presets from 6 hours to 2 years, plus a custom from/to.
+const RANGES = [[6, "6 h"], [24, "24 h"], [48, "48 h"], [168, "1 week"], [336, "2 weeks"], [720, "1 month"], [1440, "2 months"], [8760, "1 year"], [17520, "2 years"]];
+const rangeBounds = (r) => (r.from ? [r.from, r.to] : [Date.now() / 1000 - r.hours * 3600, Date.now() / 1000]);
+const rq = (r) => (r.from ? `from=${r.from}&to=${r.to}` : `hours=${r.hours}`);
+const rangeLabel = (r) => r.from ? `${new Date(r.from * 1000).toLocaleString()} to ${new Date(r.to * 1000).toLocaleString()}` : (RANGES.find((x) => x[0] === r.hours) || [0, r.hours + " h"])[1];
+function rangePicker(cur, onChange) {
+  const toLocal = (ts) => { const d = new Date(ts * 1000); d.setMinutes(d.getMinutes() - d.getTimezoneOffset()); return d.toISOString().slice(0, 16); };
+  return h("span", { class: "range" }, ...RANGES.map(([hrs, l]) =>
+    h("button", { class: "small" + (!cur.from && hrs === cur.hours ? " active" : ""), type: "button", onclick: () => onChange({ hours: hrs }) }, l)),
+  h("button", { class: "small" + (cur.from ? " active" : ""), type: "button", onclick: async () => {
+    const now = Date.now() / 1000;
+    const v = await modal("Custom time range", [
+      { name: "from", label: "From", type: "datetime-local", value: toLocal(cur.from || now - (cur.hours || 24) * 3600) },
+      { name: "to", label: "To", type: "datetime-local", value: toLocal(cur.to || now) },
+    ], "Update");
+    if (!v) return;
+    const from = Math.floor(new Date(v.from).getTime() / 1000), to = Math.floor(new Date(v.to).getTime() / 1000);
+    if (!(from < to)) return toast("From must be before To", true);
+    onChange({ from, to });
+  } }, "Custom…"));
 }
 
+// Tiny trend line for headers and lists. `pairs` is [[ts, value], ...].
+function sparkline(pairs, { color = "--series-1", fmt = (v) => v, label = "" } = {}) {
+  const W = 120, H = 28;
+  const svg = s("svg", { width: W, height: H, viewBox: `0 0 ${W} ${H}`, class: "spark", role: "img", "aria-label": label + " trend" });
+  if (!pairs || pairs.length < 2) { svg.append(s("line", { x1: 0, x2: W, y1: H - 2, y2: H - 2, class: "baseline" })); return svg; }
+  const t0 = pairs[0][0], t1 = pairs[pairs.length - 1][0];
+  let max = Math.max(...pairs.map((p) => p[1])), min = Math.min(0, ...pairs.map((p) => p[1]));
+  if (max <= min) max = min + 1;
+  const x = (t) => 1 + ((t - t0) / Math.max(t1 - t0, 1)) * (W - 4);
+  const y = (v) => H - 2 - ((v - min) / (max - min)) * (H - 5);
+  const d = pairs.map((p, i) => (i ? "L" : "M") + x(p[0]).toFixed(1) + "," + y(p[1]).toFixed(1)).join("");
+  svg.append(s("path", { d: d + `L${x(t1)},${H - 2}L${x(t0)},${H - 2}Z`, class: "area", fill: `var(${color})` }),
+    s("path", { d, class: "line", stroke: `var(${color})` }));
+  const dot = s("circle", { r: 3, class: "marker", fill: `var(${color})`, visibility: "hidden" });
+  svg.append(dot);
+  const tip = $("#tooltip");
+  svg.addEventListener("mousemove", (ev) => {
+    const r = svg.getBoundingClientRect();
+    const t = t0 + ((ev.clientX - r.left) / r.width) * (t1 - t0);
+    let best = pairs[0];
+    for (const p of pairs) if (Math.abs(p[0] - t) < Math.abs(best[0] - t)) best = p;
+    dot.setAttribute("cx", x(best[0])); dot.setAttribute("cy", y(best[1])); dot.setAttribute("visibility", "visible");
+    tip.replaceChildren(h("div", { class: "muted" }, new Date(best[0] * 1000).toLocaleString()), h("div", { class: "row" }, h("span", {}, label), h("strong", {}, fmt(best[1]))));
+    tip.hidden = false;
+    tip.style.left = Math.min(ev.clientX + 14, window.innerWidth - 220) + "px";
+    tip.style.top = ev.clientY + 14 + "px";
+  });
+  svg.addEventListener("mouseleave", () => { tip.hidden = true; dot.setAttribute("visibility", "hidden"); });
+  return svg;
+}
+
+// Used/total bar. Over 90% it turns amber, over 95% red, with an icon so it is not color alone.
+// `relative: true` is for rankings (share of the largest), where high is not a problem.
+function usageBar(name, pct, text, { relative = false } = {}) {
+  const i = h("i");
+  const lvl = pct == null || relative ? "" : pct >= 95 ? "crit" : pct >= 90 ? "warn" : "";
+  i.style.width = Math.max(0, Math.min(100, pct || 0)) + "%";
+  return h("div", { class: "ubar " + lvl },
+    h("div", { class: "ubar-head" }, h("span", { class: "ubar-name" }, name),
+      h("span", { class: "ubar-val" }, lvl ? h("span", { class: "flag", "aria-label": "high" }, "!") : null, text || fmtPct(pct))),
+    h("div", { class: "ubar-track" }, i));
+}
+const usagePct = (u) => (u.total ? (u.used / u.total) * 100 : null);
+
 // ---------------------------------------------------------------- table helper
-function table(cols, rows, { onRow, empty = "Nothing to show." } = {}) {
+// Columns with `sort` get a clickable header; nulls always sort last.
+function table(cols, rows, { onRow, empty = "Nothing to show.", sortBy = null, desc = false } = {}) {
   if (!rows.length) return h("div", { class: "empty-note" }, empty);
-  const thead = h("thead", {}, h("tr", {}, ...cols.map((c) => h("th", { class: c.num ? "num" : "" }, c.label))));
-  const tbody = h("tbody", {}, ...rows.map((r) => {
-    const tr = h("tr", { class: onRow ? "click" : "" }, ...cols.map((c) => {
-      const v = c.get(r);
-      return h("td", { class: c.num ? "num" : "" }, v == null || v === "" ? "–" : v);
+  const wrap = h("div", { class: "table-wrap" });
+  let sc = sortBy, sd = desc;
+  const render = () => {
+    let rs = rows;
+    if (sc != null && cols[sc].sort) {
+      const f = cols[sc].sort;
+      rs = [...rows].sort((a, b) => {
+        const x = f(a), y = f(b);
+        if (x == null && y == null) return 0;
+        if (x == null) return 1;
+        if (y == null) return -1;
+        const c = typeof x === "number" && typeof y === "number" ? x - y : String(x).localeCompare(String(y), undefined, { numeric: true });
+        return sd ? -c : c;
+      });
+    }
+    const thead = h("thead", {}, h("tr", {}, ...cols.map((c, ci) => {
+      if (!c.sort) return h("th", { class: c.num ? "num" : "" }, c.label);
+      const arrow = sc === ci ? (sd ? " ▼" : " ▲") : "";
+      return h("th", { class: (c.num ? "num " : "") + "sortable", "aria-sort": sc === ci ? (sd ? "descending" : "ascending") : null },
+        h("button", { type: "button", class: "th-sort", onclick: () => { if (sc === ci) sd = !sd; else { sc = ci; sd = !!c.num; } render(); } }, c.label + arrow));
+    })));
+    const tbody = h("tbody", {}, ...rs.map((r) => {
+      const tr = h("tr", { class: onRow ? "click" : "" }, ...cols.map((c) => {
+        const v = c.get(r);
+        return h("td", { class: c.num ? "num" : "" }, v == null || v === "" ? "–" : v);
+      }));
+      if (onRow) tr.addEventListener("click", (e) => { if (!e.target.closest("button,a,input")) onRow(r); });
+      return tr;
     }));
-    if (onRow) tr.addEventListener("click", (e) => { if (!e.target.closest("button,a,input")) onRow(r); });
-    return tr;
-  }));
-  return h("div", { class: "table-wrap" }, h("table", {}, thead, tbody));
+    wrap.replaceChildren(h("table", {}, thead, tbody));
+  };
+  render();
+  return wrap;
 }
 
 // ---------------------------------------------------------------- views
@@ -266,88 +394,154 @@ function showLogin() {
   input.focus();
 }
 
+// Dashboard, in the spirit of the LibreNMS default dashboard: summary tiles, an
+// availability map, top-N widgets, active alerts and the event log.
 async function viewOverview() {
   setNav("overview");
-  const [sum, devs] = await Promise.all([api("/summary"), api("/devices")]);
-  const tile = (label, value, sub) => h("div", { class: "tile" }, h("div", { class: "label" }, label), h("div", { class: "value" }, value), sub ? h("div", { class: "sub" }, sub) : null);
+  const [sum, devs, ports, alerts] = await Promise.all([api("/summary"), api("/devices"), api("/ports"), api("/alerts")]);
+  const tile = (label, value, sub, cls) => h("div", { class: "tile" + (cls ? " " + cls : "") }, h("div", { class: "label" }, label), h("div", { class: "value" }, value), sub ? h("div", { class: "sub" }, sub) : null);
   const filter = h("input", { type: "search", placeholder: "Filter by name, kind, site, model…" });
   const listBox = h("div");
   const render = () => {
     const q = filter.value.toLowerCase();
-    const rows = devs.filter((d) => !q || JSON.stringify([d.name, d.kind, d.site, d.host, d.facts?.model, d.tags]).toLowerCase().includes(q));
+    const rows = devs.filter((d) => !q || JSON.stringify([d.name, d.kind, d.site, d.host, d.facts?.model, d.facts?.location, d.tags]).toLowerCase().includes(q));
     listBox.replaceChildren(table([
-      { label: "Status", get: (d) => status(d.status === "up" && d.warnings?.length ? "warn" : d.status, d.status === "up" && d.warnings?.length ? "partial" : d.status) },
-      { label: "Device", get: (d) => h("a", { href: "#/device/" + encodeURIComponent(d.name) }, d.name) },
-      { label: "Type", get: (d) => KIND[d.kind] || d.kind },
-      { label: "Address", get: (d) => d.host },
-      { label: "Site", get: (d) => d.site },
-      { label: "Model", get: (d) => d.facts?.model },
+      { label: "Status", sort: (d) => d.status, get: (d) => status(d.status === "up" && d.warnings?.length ? "warn" : d.status, d.status === "up" && d.warnings?.length ? "partial" : d.status) },
+      { label: "Device", sort: (d) => d.name, get: (d) => h("a", { href: "#/device/" + encodeURIComponent(d.name) }, d.name) },
+      { label: "Type", sort: (d) => d.kind, get: (d) => KIND[d.kind] || d.kind },
+      { label: "Address", sort: (d) => d.host, get: (d) => d.host },
+      { label: "Location", sort: (d) => d.site || d.facts?.location, get: (d) => d.site || d.facts?.location },
+      { label: "Hardware", sort: (d) => d.facts?.model, get: (d) => d.facts?.model },
       { label: "Version", get: (d) => d.facts?.os_version },
-      { label: "Uptime", get: (d) => fmtUptime(d.facts?.uptime_secs) },
-      { label: "CPU", get: (d) => meter(d.facts?.cpu_pct) },
-      { label: "Memory", get: (d) => meter(d.facts?.mem_pct) },
-      { label: "Ports up", num: true, get: (d) => (d.ports ? `${d.ports_up}/${d.ports}` : null) },
-      { label: "APs/switches", num: true, get: (d) => (d.managed ? `${d.managed_online}/${d.managed}` : null) },
-      { label: "Clients", num: true, get: (d) => d.clients || null },
-      { label: "Last backup", get: (d) => fmtAgo(d.last_backup) },
-    ], rows, { onRow: (d) => (location.hash = "#/device/" + encodeURIComponent(d.name)), empty: devs.length ? "No devices match." : "No devices yet. Use Add device to add your first one." }));
+      { label: "Uptime", num: true, sort: (d) => d.facts?.uptime_secs, get: (d) => fmtUptime(d.facts?.uptime_secs) },
+      { label: "CPU", num: true, sort: (d) => d.facts?.cpu_pct, get: (d) => meter(d.facts?.cpu_pct) },
+      { label: "Memory", num: true, sort: (d) => d.facts?.mem_pct, get: (d) => meter(d.facts?.mem_pct) },
+      { label: "Ports up", num: true, sort: (d) => d.ports, get: (d) => (d.ports ? `${d.ports_up}/${d.ports}` : null) },
+      { label: "APs/switches", num: true, sort: (d) => d.managed, get: (d) => (d.managed ? `${d.managed_online}/${d.managed}` : null) },
+      { label: "Clients", num: true, sort: (d) => d.clients, get: (d) => d.clients || null },
+      { label: "Last backup", sort: (d) => d.last_backup, get: (d) => fmtAgo(d.last_backup) },
+    ], rows, { sortBy: 1, onRow: (d) => (location.hash = "#/device/" + encodeURIComponent(d.name)), empty: devs.length ? "No devices match." : "No devices yet. Use Add device to add your first one." }));
   };
   filter.addEventListener("input", render);
   render();
+
+  // availability map: one tile per device, plus one per AP/switch a controller manages
+  const map = h("div", { class: "availmap" });
+  for (const d of devs) {
+    const st = d.status === "up" ? (d.warnings?.length ? "warn" : "up") : d.status;
+    map.append(h("a", { class: "am " + st, href: "#/device/" + encodeURIComponent(d.name), title: `${d.name}: ${d.status}` },
+      h("span", { class: "icon", "aria-hidden": "true" }, { up: "✓", down: "✕", warn: "!", pending: "…" }[st] || "?"), d.name));
+  }
+  const top = (rows, val, fmt, link, max) => rows.length ? h("div", { class: "toplist" }, ...rows.map((r) =>
+    h("a", { href: link(r), class: "toprow" }, usageBar(r._label, max ? (val(r) / max) * 100 : val(r), fmt(val(r)), { relative: !!max })))) : h("div", { class: "empty-note" }, "No data yet.");
+  const withLabel = (list, f) => list.map((x) => ({ ...x, _label: f(x) }));
+  const topCpu = withLabel(devs.filter((d) => d.facts?.cpu_pct != null).sort((a, b) => b.facts.cpu_pct - a.facts.cpu_pct).slice(0, 8), (d) => d.name);
+  const topMem = withLabel(devs.filter((d) => d.facts?.mem_pct != null).sort((a, b) => b.facts.mem_pct - a.facts.mem_pct).slice(0, 8), (d) => d.name);
+  const portTotal = (p) => (p.in_bps || 0) + (p.out_bps || 0);
+  const topPorts = withLabel(ports.filter((p) => portTotal(p) > 0 && !["loopback", "virtual", "tunnel"].includes(p.if_type)).sort((a, b) => portTotal(b) - portTotal(a)).slice(0, 8), (p) => `${p.device} ${p.name}` + (p.description ? ` (${p.description})` : ""));
+  const portMax = topPorts.length ? portTotal(topPorts[0]) : 0;
+  const crit = alerts.filter((a) => a.severity === "critical").length;
+
   main().replaceChildren(
     h("div", { class: "grid tiles" },
       tile("Devices up", `${sum.up} / ${sum.devices}`, sum.down ? `${sum.down} down` : sum.pending ? `${sum.pending} not polled yet` : "all reachable"),
-      tile("Ports up", `${sum.ports_up} / ${sum.ports}`),
+      tile("Ports up", `${sum.ports_up} / ${sum.ports}`, `${ports.filter((p) => p.admin_up === false).length} disabled`),
       tile("Managed APs & switches online", `${sum.managed_online} / ${sum.managed}`),
       tile("Clients", sum.clients),
+      tile("Active alerts", alerts.length, alerts.length ? `${crit} critical, ${alerts.length - crit} warning` : "none", crit ? "alerting" : ""),
+    ),
+    h("div", { class: "card" }, h("div", { class: "toolbar" }, h("h2", {}, "Availability map"), h("span", { class: "spacer" }),
+      h("span", { class: "muted small" }, `${sum.up} up, ${sum.down} down, ${sum.pending} pending`)), map),
+    h("div", { class: "grid three" },
+      h("div", { class: "card" }, h("h2", {}, "Busiest devices (CPU)"), top(topCpu, (d) => d.facts.cpu_pct, fmtPct, (d) => "#/device/" + encodeURIComponent(d.name))),
+      h("div", { class: "card" }, h("h2", {}, "Memory use"), top(topMem, (d) => d.facts.mem_pct, fmtPct, (d) => "#/device/" + encodeURIComponent(d.name))),
+      h("div", { class: "card" }, h("h2", {}, "Top ports by traffic"), top(topPorts, portTotal, fmtBps, (p) => `#/device/${encodeURIComponent(p.device)}/Ports/${encodeURIComponent(p.name)}`, portMax)),
+    ),
+    h("div", { class: "grid two" },
+      h("div", { class: "card" }, h("div", { class: "toolbar" }, h("h2", {}, "Active alerts"), h("span", { class: "spacer" }), h("a", { href: "#/alerts" }, "All alerts")), alertsTable(alerts.slice(0, 10), true)),
+      h("div", { class: "card" }, h("div", { class: "toolbar" }, h("h2", {}, "Recent events"), h("span", { class: "spacer" }), h("a", { href: "#/events" }, "Event log")), eventsTable(sum.events.slice(0, 8))),
     ),
     h("div", { class: "card" }, h("div", { class: "toolbar" }, h("h2", {}, "Devices"), h("span", { class: "spacer" }), filter,
       h("button", { class: "primary", type: "button", onclick: () => (location.hash = "#/devices/new") }, "Add device")), listBox),
-    h("div", { class: "card" }, h("h2", {}, "Recent events"), eventsTable(sum.events)),
     h("p", { class: "muted" }, "netctl " + sum.version),
   );
 }
 
-function eventsTable(evs) {
+function eventsTable(evs, showDevice = true) {
   return table([
     { label: "Time", get: (e) => fmtTime(e.ts) },
     { label: "Severity", get: (e) => h("span", { class: "sev " + e.severity }, e.severity) },
-    { label: "Device", get: (e) => h("a", { href: "#/device/" + encodeURIComponent(e.device) }, e.device) },
+    ...(showDevice ? [{ label: "Device", get: (e) => h("a", { href: "#/device/" + encodeURIComponent(e.device) }, e.device) }] : []),
     { label: "Message", get: (e) => e.message },
   ], evs, { empty: "No events yet." });
 }
 
+function alertsTable(list, showDevice) {
+  return table([
+    { label: "Severity", sort: (a) => (a.severity === "critical" ? 0 : 1), get: (a) => h("span", { class: "sev " + a.severity }, a.severity) },
+    ...(showDevice ? [{ label: "Device", sort: (a) => a.device, get: (a) => h("a", { href: `#/device/${encodeURIComponent(a.device)}/Alerts` }, a.device) }] : []),
+    { label: "Alert", get: (a) => a.message },
+    { label: "Since", sort: (a) => a.since, get: (a) => h("span", { title: fmtTime(a.since) }, fmtAgo(a.since)) },
+  ], list, { empty: "No active alerts." });
+}
+
 // ---- device page
-const deviceTabs = ["Overview", "Ports", "Neighbors", "Wireless", "Firewall", "Backups", "Console"];
-async function viewDevice(name, tab) {
+function deviceTabsFor(d) {
+  const has = (k) => (d[k] || []).length > 0;
+  return [
+    ["Overview", true],
+    ["Graphs", true],
+    ["Health", has("sensors") || has("processors") || has("mempools") || has("storage")],
+    ["Ports", has("interfaces")],
+    ["VLANs", has("vlans")],
+    ["Neighbours", has("neighbors")],
+    ["Inventory", has("inventory")],
+    ["ARP", has("arp")],
+    ["Wireless", has("managed_devices") || has("client_list")],
+    ["Firewall", has("firewall_rules") || d.kind === "fortigate" || d.kind === "opnsense"],
+    ["Alerts", true],
+    ["Logs", true],
+    ["Backups", true],
+    ["Console", true],
+  ].filter((t) => t[1]).map((t) => t[0]);
+}
+
+async function viewDevice(name, tab, sub) {
   setNav("");
-  const d = await api("/devices/" + encodeURIComponent(name));
-  tab = tab || "Overview";
+  const [d, sp] = await Promise.all([api("/devices/" + encodeURIComponent(name)), api(`/devices/${encodeURIComponent(name)}/sparks?hours=24`)]);
+  const tabsList = deviceTabsFor(d);
+  if (tab === "Neighbors") tab = "Neighbours";
+  tab = tabsList.includes(tab) ? tab : "Overview";
   const f = d.facts || {};
-  const head = h("div", { class: "card" },
+  const spark = (label, pairs, fmt, color) => h("div", { class: "hspark" }, h("span", { class: "muted small" }, label),
+    sparkline(pairs, { label, fmt, color }), h("strong", {}, pairs?.length ? fmt(pairs[pairs.length - 1][1]) : "–"));
+  const head = h("div", { class: "card devhead" },
     h("div", { class: "toolbar" },
       h("h1", {}, d.name), status(d.status),
       h("span", { class: "badge" }, KIND[d.kind] || d.kind),
-      ...(d.capabilities || []).map((c) => h("span", { class: "badge" }, c)),
+      ...(d.alerts || []).length ? [h("a", { class: "badge alert", href: `#/device/${encodeURIComponent(name)}/Alerts` }, `${d.alerts.length} alert${d.alerts.length > 1 ? "s" : ""}`)] : [],
       h("span", { class: "spacer" }),
       h("button", { type: "button", onclick: async (e) => { e.target.disabled = true; try { await post(`/devices/${encodeURIComponent(name)}/poll`); toast("Polled " + name); route(); } catch (err) { toast(err.message, true); } finally { e.target.disabled = false; } } }, "Poll now"),
       h("button", { type: "button", onclick: () => (location.hash = `#/device/${encodeURIComponent(name)}/edit`) }, d.editable ? "Edit…" : "Settings"),
       d.editable ? h("button", { type: "button", class: "danger", onclick: () => deleteDevice(d) }, "Delete…") : null,
       h("button", { type: "button", class: "danger", onclick: () => doReboot(d) }, "Reboot…")),
+    h("div", { class: "devsub" },
+      h("div", { class: "muted" }, [f.model, f.os_version && (f.vendor ? f.vendor + " " : "") + f.os_version, d.host, f.location || d.site].filter(Boolean).join(" · "),
+        f.uptime_secs != null ? ` · up ${fmtUptime(f.uptime_secs)}` : ""),
+      h("div", { class: "sparks" },
+        spark("CPU", sp.cpu, fmtPct, "--series-1"),
+        spark("Memory", sp.mem, fmtPct, "--series-1"),
+        spark("Traffic", sp.traffic, fmtBps, "--series-1"))),
     d.error ? h("p", { class: "sev critical" }, d.error) : null,
     ...(d.warnings || []).map((w) => h("p", { class: "sev warning" }, w)),
-    h("div", { class: "facts" },
-      ...[["Hostname", f.hostname], ["Address", d.host], ["Model", f.model], ["Version", f.os_version], ["Serial", f.serial],
-        ["Uptime", fmtUptime(f.uptime_secs)], ["Site", d.site], ["Last poll", fmtAgo(d.last_poll)], ["Data from", (d.sources || []).join(", ")]]
-        .map(([k, v]) => h("div", {}, h("span", {}, k), v || "–"))),
-    f.description ? h("p", { class: "muted" }, f.description) : null,
   );
-  const tabs = h("div", { class: "tabs" }, ...deviceTabs.map((t) =>
+  const tabs = h("div", { class: "tabs" }, ...tabsList.map((t) =>
     h("button", { type: "button", class: t === tab ? "active" : "", onclick: () => (location.hash = `#/device/${encodeURIComponent(name)}/${t}`) }, t)));
   const body = h("div");
   main().replaceChildren(head, tabs, body);
-  const fn = { Overview: tabOverview, Ports: tabPorts, Neighbors: tabNeighbors, Wireless: tabWireless, Firewall: tabFirewall, Backups: tabBackups, Console: tabConsole }[tab];
-  await fn(d, body);
+  const fn = { Overview: tabOverview, Graphs: tabGraphs, Health: tabHealth, Ports: tabPorts, VLANs: tabVlans, Neighbours: tabNeighbors, Inventory: tabInventory, ARP: tabArp,
+    Wireless: tabWireless, Firewall: tabFirewall, Alerts: tabAlerts, Logs: tabLogs, Backups: tabBackups, Console: tabConsole }[tab];
+  await fn(d, body, sub, sp);
 }
 
 async function act(name, action, okMsg) {
@@ -368,28 +562,6 @@ async function doReboot(d, target) {
   await act(d.name, { type: "reboot", target: target || null }, "Reboot sent to " + what);
 }
 
-async function tabOverview(d, body) {
-  let hours = 24;
-  const box = h("div");
-  const load = async () => {
-    const pts = await api(`/devices/${encodeURIComponent(d.name)}/series?hours=${hours}`);
-    const cpu = pts.filter((p) => p.cpu != null).map((p) => ({ t: p.ts, v: p.cpu }));
-    const mem = pts.filter((p) => p.mem != null).map((p) => ({ t: p.ts, v: p.mem }));
-    const cl = pts.filter((p) => p.clients != null).map((p) => ({ t: p.ts, v: p.clients }));
-    const avail = pts.length ? Math.round((pts.filter((p) => p.up).length / pts.length) * 1000) / 10 : null;
-    box.replaceChildren(
-      h("div", { class: "grid two" },
-        h("div", { class: "card" }, h("div", { class: "chart-head" }, h("h2", {}, "CPU and memory"), rangePicker(hours, (x) => { hours = x; load(); })),
-          lineChart([{ name: "CPU", color: "--series-1", points: cpu }, { name: "Memory", color: "--series-2", points: mem }], { yFmt: fmtPct, yMax: 100 })),
-        h("div", { class: "card" }, h("h2", {}, "Availability"),
-          h("div", { class: "tile" }, h("div", { class: "label" }, `Polls answered, last ${hours} h`), h("div", { class: "value" }, avail == null ? "–" : avail + "%")),
-          cl.length ? h("div", {}, h("h2", {}, "Clients"), lineChart([{ name: "Clients", color: "--series-1", points: cl }], { yFmt: (v) => Math.round(v) })) : null),
-      ));
-  };
-  body.replaceChildren(box);
-  await load();
-}
-
 async function portActions(d, i) {
   const choice = await modal("Port " + i.name, [
     { name: "action", label: "Action", type: "select", options: [i.admin_up === false ? "Enable port" : "Disable port", "Set description", "Set access VLAN"] },
@@ -408,62 +580,319 @@ async function portActions(d, i) {
   }
 }
 
-async function tabPorts(d, body) {
+const devApi = (d, path) => api(`/devices/${encodeURIComponent(d.name)}${path}`);
+const card = (title, ...kids) => h("div", { class: "card" }, typeof title === "string" ? h("h2", {}, title) : title, ...kids);
+const kv = (rows) => h("table", { class: "kv" }, h("tbody", {}, ...rows.filter((r) => r[1] != null && r[1] !== "").map(([k, v]) => h("tr", {}, h("th", {}, k), h("td", {}, v)))));
+const portState = (i) => (i.admin_up === false ? "disabled" : i.oper_up ? "up" : i.oper_up === false ? "down" : "unknown");
+const SENSOR_CLASSES = [["temperature", "Temperature"], ["fan", "Fans"], ["power", "Power"], ["voltage", "Voltage"], ["current", "Current"], ["dbm", "Optical power (dBm)"], ["humidity", "Humidity"], ["state", "State"], ["other", "Other"]];
+
+// Overview: system facts, overall traffic, port summary, availability and health at a glance.
+async function tabOverview(d, body) {
+  const f = d.facts || {};
+  const ifs = d.interfaces || [];
+  let r = { hours: 24 };
+  const trafficBox = h("div"), cpuBox = h("div"), memBox = h("div");
+  const loadCharts = async () => {
+    const [tr, ser] = await Promise.all([devApi(d, `/traffic?${rq(r)}`), devApi(d, `/series?${rq(r)}`)]);
+    trafficBox.replaceChildren(h("div", { class: "chart-head" }, h("h2", {}, "Overall traffic"), rangePicker(r, (x) => { r = x; loadCharts(); })),
+      lineChart([
+        { name: "In", color: "--series-1", points: tr.map((p) => ({ t: p.ts, v: p.in_bps })) },
+        { name: "Out", color: "--series-2", neg: true, points: tr.map((p) => ({ t: p.ts, v: p.out_bps })) },
+      ], { yFmt: fmtBps, height: 200, range: r }));
+    cpuBox.replaceChildren(lineChart([{ name: "CPU", color: "--series-1", points: ser.filter((p) => p.cpu != null).map((p) => ({ t: p.ts, v: p.cpu })) }], { yFmt: fmtPct, yMax: 100, height: 120, range: r }));
+    memBox.replaceChildren(lineChart([{ name: "Memory", color: "--series-1", points: ser.filter((p) => p.mem != null).map((p) => ({ t: p.ts, v: p.mem })) }], { yFmt: fmtPct, yMax: 100, height: 120, range: r }));
+  };
+  const [avail, evs] = await Promise.all([devApi(d, "/availability?days=90"), api(`/events?device=${encodeURIComponent(d.name)}&limit=8`)]);
+
+  const counts = { total: ifs.length, up: 0, down: 0, disabled: 0 };
+  for (const i of ifs) { const st = portState(i); if (counts[st] != null) counts[st]++; }
+  const portList = h("div", { class: "portlist" }, ...ifs.map((i) => {
+    const st = portState(i);
+    return h("a", { class: "pchip " + st, href: `#/device/${encodeURIComponent(d.name)}/Ports/${encodeURIComponent(i.name)}`, title: `${i.name}: ${st}` + (i.description ? ` (${i.description})` : "") }, h("span", { class: "dot" }), i.name);
+  }));
+
+  const availBar = h("div", { class: "availbar", role: "img", "aria-label": `Availability over ${avail.days.length} days` });
+  const tip = $("#tooltip");
+  for (const day of avail.days) {
+    const lvl = day.pct == null ? "none" : day.pct >= 99.9 ? "good" : day.pct >= 95 ? "warn" : "bad";
+    const seg = h("span", { class: "seg " + lvl });
+    seg.addEventListener("mousemove", (ev) => {
+      tip.replaceChildren(h("div", { class: "muted" }, new Date(day.ts * 1000).toLocaleDateString() + " – " + new Date((day.ts + 86400) * 1000).toLocaleDateString()),
+        h("div", { class: "row" }, h("span", {}, "Reachable"), h("strong", {}, day.pct == null ? "no data" : day.pct.toFixed(2) + "%")));
+      tip.hidden = false; tip.style.left = Math.min(ev.clientX + 14, window.innerWidth - 220) + "px"; tip.style.top = ev.clientY + 14 + "px";
+    });
+    seg.addEventListener("mouseleave", () => (tip.hidden = true));
+    availBar.append(seg);
+  }
+
+  const sensors = d.sensors || [];
+  const byClass = (c) => sensors.filter((x) => x.class === c);
+  const sensorBadge = (x) => h("span", { class: "sbadge " + x.status, title: x.name },
+    x.status === "warning" || x.status === "critical" ? h("span", { class: "flag" }, "!") : null, h("span", { class: "sname" }, x.name), h("strong", {}, fmtSensor(x)));
+  const healthRows = SENSOR_CLASSES.map(([c, label]) => byClass(c).length ? h("div", { class: "hgroup" }, h("div", { class: "muted small" }, label), h("div", { class: "sbadges" }, ...byClass(c).map(sensorBadge))) : null).filter(Boolean);
+  const poe = d.poe;
+
+  const left = h("div", {},
+    card("System", kv([
+      ["System name", f.hostname],
+      ["Address", d.host],
+      ["Hardware", f.model],
+      ["Operating system", [KIND[d.kind] || d.kind, f.os_version].filter(Boolean).join(" ")],
+      ["Serial", f.serial],
+      ["Object ID", f.object_id ? h("span", { class: "mono" }, f.object_id) : null],
+      ["Contact", f.contact],
+      ["Location", f.location],
+      ["Site", d.site],
+      ["Device added", d.first_seen ? `${fmtAgo(d.first_seen)} (${fmtTime(d.first_seen)})` : null],
+      ["Last polled", d.last_poll ? `${fmtAgo(d.last_poll)} (${fmtTime(d.last_poll)})` : "never"],
+      ["Data from", (d.sources || []).join(", ")],
+      ["Uptime", f.uptime_secs != null ? fmtUptime(f.uptime_secs) : null],
+      ["Description", f.description],
+    ])),
+    h("div", { class: "card" }, trafficBox),
+    ifs.length ? card(h("div", { class: "toolbar" }, h("h2", {}, "Ports"), h("span", { class: "spacer" }), h("a", { href: `#/device/${encodeURIComponent(d.name)}/Ports` }, "All ports")),
+      h("div", { class: "pcounts" },
+        h("span", {}, h("strong", {}, counts.total), " total"),
+        h("span", { class: "pchip up" }, h("span", { class: "dot" }), h("strong", {}, counts.up), " up"),
+        h("span", { class: "pchip down" }, h("span", { class: "dot" }), h("strong", {}, counts.down), " down"),
+        h("span", { class: "pchip disabled" }, h("span", { class: "dot" }), h("strong", {}, counts.disabled), " disabled")),
+      portList) : null,
+    card(h("div", { class: "toolbar" }, h("h2", {}, `Availability (${avail.days.length} days)`), h("span", { class: "spacer" }),
+      h("strong", {}, avail.pct == null ? "no data" : avail.pct.toFixed(3) + "% reachable")), availBar,
+      h("div", { class: "muted small availlegend" }, h("span", { class: "seg good" }), "100%", h("span", { class: "seg warn" }), "95–99.9%", h("span", { class: "seg bad" }), "below 95%", h("span", { class: "seg none" }), "no data")),
+    card(h("div", { class: "toolbar" }, h("h2", {}, "Recent events"), h("span", { class: "spacer" }), h("a", { href: `#/device/${encodeURIComponent(d.name)}/Logs` }, "All events")), eventsTable(evs, false)),
+  );
+  const procs = d.processors || [], pools = d.mempools || [], disks = d.storage || [];
+  const right = h("div", {},
+    (d.alerts || []).length ? card(h("div", { class: "toolbar" }, h("h2", {}, "Active alerts")), alertsTable(d.alerts, false)) : null,
+    card(h("div", { class: "toolbar" }, h("h2", {}, "Processors"), h("span", { class: "spacer" }), h("span", { class: "muted" }, f.cpu_pct != null ? `average ${fmtPct(f.cpu_pct)}` : "")),
+      cpuBox, ...procs.map((p) => usageBar(p.name, p.load_pct))),
+    card(h("div", { class: "toolbar" }, h("h2", {}, "Memory"), h("span", { class: "spacer" }), h("span", { class: "muted" }, f.mem_pct != null ? `${fmtPct(f.mem_pct)} used` : "")),
+      memBox, ...pools.map((m) => usageBar(m.name, usagePct(m), `${fmtBytes(m.used)} / ${fmtBytes(m.total)} (${fmtPct(usagePct(m))})`))),
+    disks.length ? card("Storage", ...disks.map((m) => usageBar(m.name, usagePct(m), `${fmtBytes(m.used)} / ${fmtBytes(m.total)} (${fmtPct(usagePct(m))})`))) : null,
+    healthRows.length ? card(h("div", { class: "toolbar" }, h("h2", {}, "Health"), h("span", { class: "spacer" }), h("a", { href: `#/device/${encodeURIComponent(d.name)}/Health` }, "Health details")), ...healthRows) : null,
+    poe ? card("Power over Ethernet", kv([
+      ["Powered devices connected", poe.ports_delivering],
+      ["Power drawn", poe.consumption_w != null ? `${poe.consumption_w} W` : null],
+      ["Power budget", poe.budget_w != null ? `${poe.budget_w} W` : null],
+    ]), poe.budget_w ? usageBar("Budget used", (poe.consumption_w / poe.budget_w) * 100) : null) : null,
+    (d.managed_devices || []).length ? card("Managed devices", kv([
+      ["Online", `${d.managed_online} of ${d.managed}`], ["Clients", d.clients]])) : null,
+  );
+  body.replaceChildren(h("div", { class: "grid devgrid" }, left, right));
+  await loadCharts();
+}
+
+// Graphs: pick a metric, see it at every preset range (thumbnails), and large for the chosen one.
+const GRAPHS = {
+  Traffic: { src: "traffic", fmt: fmtBps, series: (p) => [["In", "--series-1", p.map((x) => ({ t: x.ts, v: x.in_bps })), false], ["Out", "--series-2", p.map((x) => ({ t: x.ts, v: x.out_bps })), true]] },
+  Packets: { src: "traffic", fmt: fmtPps, series: (p) => [["In", "--series-1", p.map((x) => ({ t: x.ts, v: x.in_pps })), false], ["Out", "--series-2", p.map((x) => ({ t: x.ts, v: x.out_pps })), true]] },
+  Errors: { src: "traffic", fmt: (v) => v.toFixed(2) + "/s", series: (p) => [["In", "--series-1", p.map((x) => ({ t: x.ts, v: x.in_err })), false], ["Out", "--series-2", p.map((x) => ({ t: x.ts, v: x.out_err })), true]] },
+  CPU: { src: "series", fmt: fmtPct, max: 100, series: (p) => [["CPU", "--series-1", p.filter((x) => x.cpu != null).map((x) => ({ t: x.ts, v: x.cpu }))]] },
+  Memory: { src: "series", fmt: fmtPct, max: 100, series: (p) => [["Memory", "--series-1", p.filter((x) => x.mem != null).map((x) => ({ t: x.ts, v: x.mem }))]] },
+  Clients: { src: "series", fmt: (v) => Math.round(v), series: (p) => [["Clients", "--series-1", p.filter((x) => x.clients != null).map((x) => ({ t: x.ts, v: x.clients }))]] },
+  Availability: { src: "series", fmt: fmtPct, max: 100, series: (p) => [["Reachable", "--series-1", p.map((x) => ({ t: x.ts, v: x.up * 100 }))]] },
+};
+const toSeries = (g, pts) => g.series(pts).map(([name, color, points, neg]) => ({ name, color, points, neg }));
+
+function graphPage(title, fetcher, g, initial) {
+  let r = initial || { hours: 24 };
+  const thumbs = h("div", { class: "thumbs" });
+  const big = h("div");
+  const loadBig = async () => {
+    const pts = await fetcher(r);
+    big.replaceChildren(h("div", { class: "chart-head" }, h("h2", {}, `${title}: ${rangeLabel(r)}`), rangePicker(r, (x) => { r = x; loadBig(); markThumbs(); })),
+      lineChart(toSeries(g, pts), { yFmt: g.fmt, yMax: g.max, height: 300, range: r }));
+  };
+  const markThumbs = () => thumbs.querySelectorAll(".thumb").forEach((t) => t.classList.toggle("active", !r.from && +t.dataset.hours === r.hours));
+  for (const [hrs, label] of RANGES) {
+    const box = h("div", { class: "thumb-chart" });
+    const t = h("button", { type: "button", class: "thumb", "data-hours": hrs, onclick: () => { r = { hours: hrs }; loadBig(); markThumbs(); } }, h("span", { class: "small" }, label), box);
+    thumbs.append(t);
+    fetcher({ hours: hrs }).then((pts) => box.replaceChildren(lineChart(toSeries(g, pts), { yFmt: g.fmt, yMax: g.max, height: 60, mini: true, range: { hours: hrs } }))).catch(() => {});
+  }
+  markThumbs();
+  loadBig();
+  return h("div", {}, h("div", { class: "card" }, thumbs), h("div", { class: "card" }, big));
+}
+
+async function tabGraphs(d, body, sub) {
+  const pick = GRAPHS[sub] ? sub : "Traffic";
+  const g = GRAPHS[pick];
+  const sel = h("div", { class: "range graphsel" }, ...Object.keys(GRAPHS).map((k) =>
+    h("button", { type: "button", class: "small" + (k === pick ? " active" : ""), onclick: () => (location.hash = `#/device/${encodeURIComponent(d.name)}/Graphs/${k}`) }, k)));
+  body.replaceChildren(h("div", { class: "toolbar" }, sel), graphPage(pick, (r) => devApi(d, `/${g.src}?${rq(r)}`), g));
+}
+
+// Health: every sensor with its 24-hour trend; click one for its full graph.
+async function tabHealth(d, body, sub, sp) {
+  const sensors = d.sensors || [];
+  const graph = h("div");
+  const showSensor = (x) => {
+    const g = { fmt: (v) => (Math.round(v * 10) / 10) + (x.unit ? " " + x.unit : ""), series: (p) => [[x.name, "--series-1", p.map((q) => ({ t: q.ts, v: q.v }))]] };
+    graph.replaceChildren(graphPage(`${x.name}`, (r) => devApi(d, `/sensor?key=${encodeURIComponent(x.key)}&${rq(r)}`), g));
+    graph.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  };
+  const sections = SENSOR_CLASSES.map(([c, label]) => {
+    const list = sensors.filter((x) => x.class === c);
+    if (!list.length) return null;
+    return card(`${label} (${list.length})`, table([
+      { label: "Status", sort: (x) => x.status, get: (x) => status(x.status === "ok" ? "up" : x.status === "critical" ? "down" : x.status === "warning" ? "warn" : "unknown", x.status) },
+      { label: "Sensor", sort: (x) => x.name, get: (x) => x.name },
+      { label: "Current", num: true, sort: (x) => x.value, get: (x) => fmtSensor(x) },
+      { label: "Last 24 hours", get: (x) => x.value != null ? sparkline(sp.sensors?.[x.key] || [], { label: x.name, fmt: (v) => fmtSensor({ ...x, value: v, state: null }) }) : null },
+    ], list, { sortBy: 1, onRow: (x) => x.value != null && showSensor(x) }));
+  }).filter(Boolean);
+  const procs = d.processors || [], pools = d.mempools || [], disks = d.storage || [];
+  body.replaceChildren(
+    graph,
+    h("div", { class: "grid three" },
+      procs.length ? card("Processors", ...procs.map((p) => usageBar(p.name, p.load_pct))) : null,
+      pools.length ? card("Memory pools", ...pools.map((m) => usageBar(m.name, usagePct(m), `${fmtBytes(m.used)} / ${fmtBytes(m.total)}`))) : null,
+      disks.length ? card("Storage", ...disks.map((m) => usageBar(m.name, usagePct(m), `${fmtBytes(m.used)} / ${fmtBytes(m.total)}`))) : null),
+    ...sections,
+    sections.length ? h("p", { class: "muted" }, "Click a sensor with a value to see its history.") : card("Sensors", h("div", { class: "empty-note" }, "No temperature, fan or power sensors reported over SNMP.")),
+  );
+}
+
+// Ports: the detailed table from LibreNMS, plus traffic, packets and errors per port.
+function portColumns(showDevice) {
+  return [
+    ...(showDevice ? [{ label: "Device", sort: (i) => i.device, get: (i) => h("a", { href: `#/device/${encodeURIComponent(i.device)}/Ports` }, i.device) }] : []),
+    { label: "Status", sort: portState, get: (i) => { const st = portState(i); return status({ up: "up", down: "down", disabled: "pending" }[st] || "unknown", st); } },
+    { label: "Port", sort: (i) => i.name, get: (i) => showDevice ? h("a", { href: `#/device/${encodeURIComponent(i.device)}/Ports/${encodeURIComponent(i.name)}` }, i.name) : i.name },
+    { label: "Description", sort: (i) => i.description, get: (i) => i.description },
+    { label: "Changed", num: true, sort: (i) => i.last_change_secs, get: (i) => (i.last_change_secs == null ? null : h("span", { title: fmtTime(Date.now() / 1000 - i.last_change_secs) }, fmtUptime(i.last_change_secs) + " ago")) },
+    { label: "Speed", num: true, sort: (i) => i.speed_mbps, get: (i) => fmtSpeed(i.speed_mbps) },
+    { label: "Duplex", sort: (i) => i.duplex, get: (i) => i.duplex },
+    { label: "VLAN", num: true, sort: (i) => i.vlan, get: (i) => i.vlan },
+    { label: "In", num: true, sort: (i) => i.in_bps, get: (i) => fmtBps(i.in_bps) },
+    { label: "Out", num: true, sort: (i) => i.out_bps, get: (i) => fmtBps(i.out_bps) },
+    { label: "Pkts in", num: true, sort: (i) => i.in_pps, get: (i) => (i.in_pps == null ? null : fmtPps(i.in_pps)) },
+    { label: "Pkts out", num: true, sort: (i) => i.out_pps, get: (i) => (i.out_pps == null ? null : fmtPps(i.out_pps)) },
+    { label: "Err rate", num: true, sort: (i) => (i.in_err_rate || 0) + (i.out_err_rate || 0), get: (i) => (i.in_err_rate == null ? null : `${i.in_err_rate.toFixed(2)}/${i.out_err_rate.toFixed(2)}`) },
+    { label: "Errors in/out", num: true, sort: (i) => (i.in_errors || 0) + (i.out_errors || 0), get: (i) => (i.in_errors == null ? null : `${fmtNum(i.in_errors)}/${fmtNum(i.out_errors ?? 0)}`) },
+    { label: "Media", sort: (i) => i.if_type, get: (i) => i.if_type },
+    { label: "MAC", get: (i) => (i.mac ? h("span", { class: "mono" }, i.mac) : null) },
+    { label: "IP", sort: (i) => i.ip, get: (i) => i.ip },
+    { label: "PoE", get: (i) => (i.poe_delivering == null ? null : i.poe_delivering ? "powering" : "off") },
+  ];
+}
+
+function portFilter(all, render) {
+  const filter = h("input", { type: "search", placeholder: "Filter ports…" });
+  const state = h("select", {}, ...["All ports", "Up", "Down", "Disabled", "With errors"].map((o) => h("option", {}, o)));
+  const apply = () => {
+    const q = filter.value.toLowerCase();
+    const st = state.value;
+    render(all.filter((i) => (!q || [i.device, i.name, i.description, i.ip, i.mac].join(" ").toLowerCase().includes(q))
+      && (st === "All ports" || (st === "With errors" ? (i.in_err_rate || i.out_err_rate) > 0 : portState(i) === st.toLowerCase()))));
+  };
+  filter.addEventListener("input", apply);
+  state.addEventListener("change", apply);
+  return { controls: [state, filter], apply };
+}
+
+async function tabPorts(d, body, sub) {
   const ifs = d.interfaces || [];
   const graph = h("div");
-  const filter = h("input", { type: "search", placeholder: "Filter ports…" });
-  const onlyUp = h("input", { type: "checkbox", id: "onlyup" });
   const list = h("div");
-  const showGraph = (i, hours = 24) => {
+  const showGraph = (i) => {
+    const fetcher = (r) => devApi(d, `/port?if=${encodeURIComponent(i.name)}&${rq(r)}`);
+    let r = { hours: 24 };
+    const box = h("div");
     const load = async () => {
-      const pts = await api(`/devices/${encodeURIComponent(d.name)}/port?if=${encodeURIComponent(i.name)}&hours=${hours}`);
-      graph.replaceChildren(h("div", { class: "card" },
-        h("div", { class: "chart-head" }, h("h2", {}, `Traffic on ${i.name}` + (i.description ? ` (${i.description})` : "")), rangePicker(hours, (x) => { hours = x; load(); })),
-        lineChart([
-          { name: "In", color: "--series-1", points: pts.map((p) => ({ t: p.ts, v: p.in_bps })) },
-          { name: "Out", color: "--series-2", points: pts.map((p) => ({ t: p.ts, v: p.out_bps })) },
-        ], { yFmt: fmtBps, height: 260 }),
-        pts.some((p) => p.in_err || p.out_err)
-          ? h("div", {}, h("h2", {}, "Errors per second"), lineChart([
-            { name: "In errors", color: "--series-1", points: pts.map((p) => ({ t: p.ts, v: p.in_err })) },
-            { name: "Out errors", color: "--series-2", points: pts.map((p) => ({ t: p.ts, v: p.out_err })) }], { yFmt: (v) => v.toFixed(2), height: 140 }))
-          : h("p", { class: "muted" }, "No errors in this period.")));
-      graph.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      const pts = await fetcher(r);
+      box.replaceChildren(
+        h("div", { class: "chart-head" }, h("h2", {}, `${i.name}` + (i.description ? ` (${i.description})` : "") + `: ${rangeLabel(r)}`),
+          h("span", { class: "toolbar" }, rangePicker(r, (x) => { r = x; load(); }), h("button", { class: "small", type: "button", onclick: () => portActions(d, i) }, "Change port…"))),
+        h("h2", { class: "sub" }, "Traffic"), lineChart(toSeries(GRAPHS.Traffic, pts), { yFmt: fmtBps, height: 240, range: r }),
+        h("div", { class: "grid two" },
+          h("div", {}, h("h2", { class: "sub" }, "Packets"), lineChart(toSeries(GRAPHS.Packets, pts), { yFmt: fmtPps, height: 140, range: r })),
+          h("div", {}, h("h2", { class: "sub" }, "Errors"), pts.some((p) => p.in_err || p.out_err)
+            ? lineChart(toSeries(GRAPHS.Errors, pts), { yFmt: GRAPHS.Errors.fmt, height: 140, range: r })
+            : h("p", { class: "muted" }, "No errors in this period."))));
     };
-    load();
+    graph.replaceChildren(h("div", { class: "card" }, box));
+    load().then(() => graph.scrollIntoView({ behavior: "smooth", block: "nearest" }));
   };
-  const render = () => {
-    const q = filter.value.toLowerCase();
-    const rows = ifs.filter((i) => (!q || (i.name + " " + (i.description || "")).toLowerCase().includes(q)) && (!onlyUp.checked || i.oper_up));
-    list.replaceChildren(table([
-      { label: "Status", get: (i) => i.admin_up === false ? status("pending", "disabled") : status(i.oper_up ? "up" : i.oper_up === false ? "down" : "unknown") },
-      { label: "Port", get: (i) => i.name },
-      { label: "Description", get: (i) => i.description },
-      { label: "Speed", get: (i) => fmtSpeed(i.speed_mbps) },
-      { label: "VLAN", num: true, get: (i) => i.vlan },
-      { label: "IP", get: (i) => i.ip },
-      { label: "In", num: true, get: (i) => fmtBps(i.in_bps) },
-      { label: "Out", num: true, get: (i) => fmtBps(i.out_bps) },
-      { label: "Errors in/out", num: true, get: (i) => (i.in_errors == null ? null : `${i.in_errors}/${i.out_errors ?? 0}`) },
-      { label: "", get: (i) => h("button", { class: "small", type: "button", onclick: () => portActions(d, i) }, "Change…") },
-    ], rows, { onRow: (i) => showGraph(i), empty: "No interfaces reported (add SNMP, or check the driver credentials)." }));
-  };
-  filter.addEventListener("input", render);
-  onlyUp.addEventListener("change", render);
-  render();
+  const cols = [...portColumns(false), { label: "", get: (i) => h("button", { class: "small", type: "button", onclick: () => portActions(d, i) }, "Change…") }];
+  const f = portFilter(ifs, (rows) => list.replaceChildren(table(cols, rows, { onRow: showGraph, empty: ifs.length ? "No ports match." : "No interfaces reported (add SNMP, or check the driver credentials)." })));
+  f.apply();
   body.replaceChildren(graph, h("div", { class: "card" },
-    h("div", { class: "toolbar" }, h("h2", {}, `Ports (${ifs.length})`), h("span", { class: "spacer" }), h("label", { for: "onlyup" }, onlyUp, " Only ports that are up"), filter),
-    h("p", { class: "muted" }, "Click a port to see its traffic graph."), list));
+    h("div", { class: "toolbar" }, h("h2", {}, `Ports (${ifs.length})`), h("span", { class: "spacer" }), ...f.controls),
+    h("p", { class: "muted" }, "Click a port for its traffic, packet and error graphs. Click a column title to sort."), list));
+  const pre = sub && ifs.find((i) => i.name === sub);
+  if (pre) showGraph(pre);
+}
+
+async function tabVlans(d, body) {
+  const ifs = d.interfaces || [];
+  body.replaceChildren(card(`VLANs (${(d.vlans || []).length})`, table([
+    { label: "VLAN", num: true, sort: (v) => v.id, get: (v) => v.id },
+    { label: "Name", sort: (v) => v.name, get: (v) => v.name },
+    { label: "Access ports", get: (v) => ifs.filter((i) => i.vlan === v.id).map((i) => i.name).join(", ") },
+  ], d.vlans || [], { sortBy: 0 })));
 }
 
 async function tabNeighbors(d, body) {
-  body.replaceChildren(h("div", { class: "card" }, h("h2", {}, "LLDP / CDP neighbours and uplinks"), table([
-    { label: "Local port", get: (n) => n.local_port },
-    { label: "Neighbour", get: (n) => n.remote_name },
+  body.replaceChildren(card("LLDP / CDP neighbours and uplinks", table([
+    { label: "Local port", sort: (n) => n.local_port, get: (n) => n.local_port },
+    { label: "Neighbour", sort: (n) => n.remote_name, get: (n) => n.remote_name },
     { label: "Remote port", get: (n) => n.remote_port },
     { label: "Address", get: (n) => n.remote_ip },
     { label: "Learned via", get: (n) => n.protocol },
   ], d.neighbors || [], { empty: "No neighbours seen. Enable LLDP or CDP on the device." })));
+}
+
+// Inventory: the ENTITY-MIB tree (chassis, modules, PSUs, fans, transceivers), indented by containment.
+async function tabInventory(d, body) {
+  const items = d.inventory || [];
+  const kids = new Map();
+  for (const it of items) { const k = it.parent || 0; if (!kids.has(k)) kids.set(k, []); kids.get(k).push(it); }
+  const ids = new Set(items.map((i) => i.index));
+  const ordered = [];
+  const walk = (p, depth) => { for (const it of kids.get(p) || []) { ordered.push([it, depth]); walk(it.index, depth + 1); } };
+  for (const it of items) if (!it.parent || !ids.has(it.parent)) { ordered.push([it, 0]); walk(it.index, 1); }
+  body.replaceChildren(card(`Inventory (${items.length})`, table([
+    { label: "Name", get: ([it, depth]) => { const s = h("span", { class: "tree" }, it.name || it.description || `#${it.index}`); s.style.paddingLeft = depth * 18 + "px"; return s; } },
+    { label: "Class", get: ([it]) => it.class },
+    { label: "Description", get: ([it]) => it.description },
+    { label: "Model", get: ([it]) => it.model },
+    { label: "Serial", get: ([it]) => (it.serial ? h("span", { class: "mono" }, it.serial) : null) },
+    { label: "Hardware", get: ([it]) => it.hardware_rev },
+    { label: "Firmware", get: ([it]) => it.firmware_rev },
+    { label: "Software", get: ([it]) => it.software_rev },
+  ], ordered)));
+}
+
+async function tabArp(d, body) {
+  const all = d.arp || [];
+  const list = h("div");
+  const filter = h("input", { type: "search", placeholder: "Filter by IP, MAC or interface…" });
+  const render = () => {
+    const q = filter.value.toLowerCase();
+    list.replaceChildren(table([
+      { label: "IP address", sort: (a) => a.ip.split(".").map((x) => x.padStart(3, "0")).join("."), get: (a) => a.ip },
+      { label: "MAC address", sort: (a) => a.mac, get: (a) => h("span", { class: "mono" }, a.mac) },
+      { label: "Interface", sort: (a) => a.interface, get: (a) => a.interface },
+    ], all.filter((a) => !q || [a.ip, a.mac, a.interface].join(" ").toLowerCase().includes(q)), { sortBy: 0, empty: "No entries match." }));
+  };
+  filter.addEventListener("input", render);
+  render();
+  body.replaceChildren(h("div", { class: "card" }, h("div", { class: "toolbar" }, h("h2", {}, `ARP table (${all.length})`), h("span", { class: "spacer" }), filter), list));
+}
+
+async function tabAlerts(d, body) {
+  body.replaceChildren(
+    card("Active alerts", alertsTable(d.alerts || [], false)),
+    card("Alert rules", h("p", { class: "muted" }, "Built-in rules, checked on every poll: device unreachable; a processor at 90% or more; a memory pool at 90% or more; storage at 90% (warning) or 95% (critical); a sensor reporting warning or critical; a managed AP or switch offline; PoE draw at 90% of the budget. Each alert writes an event when it starts and when it clears.")),
+  );
+}
+
+async function tabLogs(d, body) {
+  const evs = await api(`/events?device=${encodeURIComponent(d.name)}&limit=500`);
+  body.replaceChildren(card(`Event log (${evs.length})`, eventsTable(evs, false)));
 }
 
 async function tabWireless(d, body) {
@@ -910,6 +1339,24 @@ async function viewBackups() {
     backupsTable(list, { showDevice: true, reload: viewBackups })));
 }
 
+async function viewPorts() {
+  setNav("ports");
+  const all = await api("/ports");
+  const list = h("div");
+  const f = portFilter(all, (rows) => list.replaceChildren(table(portColumns(true), rows, { sortBy: 0,
+    onRow: (i) => (location.hash = `#/device/${encodeURIComponent(i.device)}/Ports/${encodeURIComponent(i.name)}`), empty: "No ports match." })));
+  f.apply();
+  main().replaceChildren(h("div", { class: "card" },
+    h("div", { class: "toolbar" }, h("h2", {}, `All ports (${all.length})`), h("span", { class: "spacer" }), ...f.controls), list));
+}
+
+async function viewAlerts() {
+  setNav("alerts");
+  const list = await api("/alerts");
+  main().replaceChildren(card(`Active alerts (${list.length})`, alertsTable(list, true)),
+    h("p", { class: "muted" }, "Alerts are raised and cleared on each poll. Their history is in the event log."));
+}
+
 async function viewEvents() {
   setNav("events");
   const evs = await api("/events?limit=500");
@@ -937,7 +1384,9 @@ async function route() {
   try {
     if (parts[0] === "devices" && parts[1] === "new") await viewDeviceForm(null);
     else if (parts[0] === "device" && parts[1] && parts[2] === "edit") await viewDeviceForm(parts[1]);
-    else if (parts[0] === "device" && parts[1]) await viewDevice(parts[1], parts[2]);
+    else if (parts[0] === "device" && parts[1]) await viewDevice(parts[1], parts[2], parts[3]);
+    else if (parts[0] === "ports") await viewPorts();
+    else if (parts[0] === "alerts") await viewAlerts();
     else if (parts[0] === "topology") await viewTopology();
     else if (parts[0] === "backups") await viewBackups();
     else if (parts[0] === "events") await viewEvents();

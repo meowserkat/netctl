@@ -10,7 +10,14 @@ use std::sync::Mutex;
 
 pub struct Store {
     db: Mutex<Connection>,
+    /// Days of raw (per-poll) samples kept; older ranges are served from hourly rollups.
+    raw_days: i64,
 }
+
+/// Longest span served from raw samples before switching to hourly rollups.
+const RAW_SPAN: i64 = 8 * 86400;
+/// Graphs are thinned to about this many points.
+pub const MAX_POINTS: usize = 600;
 
 #[derive(Debug, Serialize)]
 pub struct DeviceState {
@@ -21,22 +28,59 @@ pub struct DeviceState {
     pub snapshot: Option<Snapshot>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Clone, Default)]
 pub struct RatePoint {
     pub ts: i64,
     pub in_bps: f64,
     pub out_bps: f64,
+    /// Packets per second (unicast).
+    pub in_pps: f64,
+    pub out_pps: f64,
+    /// Errors per second.
     pub in_err: f64,
     pub out_err: f64,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Clone)]
 pub struct DevPoint {
     pub ts: i64,
     pub cpu: Option<f64>,
     pub mem: Option<f64>,
-    pub clients: Option<i64>,
-    pub up: bool,
+    pub clients: Option<f64>,
+    /// Fraction of polls that succeeded in this point (1 = reachable).
+    pub up: f64,
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct ValuePoint {
+    pub ts: i64,
+    pub v: f64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Availability {
+    /// Percent reachable over the whole window (None when never polled).
+    pub pct: Option<f64>,
+    /// One entry per day, oldest first.
+    pub days: Vec<DayAvail>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DayAvail {
+    pub ts: i64,
+    pub pct: Option<f64>,
+}
+
+/// One raw counter sample of an interface.
+#[derive(Clone)]
+struct IfRow {
+    ts: i64,
+    in_oct: Option<i64>,
+    out_oct: Option<i64>,
+    in_err: Option<i64>,
+    out_err: Option<i64>,
+    in_pkts: Option<i64>,
+    out_pkts: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -57,6 +101,15 @@ pub struct Event {
     pub device: String,
     pub severity: String,
     pub message: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ActiveAlert {
+    pub device: String,
+    pub key: String,
+    pub severity: String,
+    pub message: String,
+    pub since: i64,
 }
 
 #[derive(Debug, Serialize)]
@@ -111,9 +164,56 @@ impl Store {
             CREATE TABLE IF NOT EXISTS audit (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, device TEXT NOT NULL,
                 action TEXT NOT NULL, ok INTEGER NOT NULL, output TEXT NOT NULL, actor TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS sensor_samples (
+                device TEXT NOT NULL, sensor TEXT NOT NULL, ts INTEGER NOT NULL, value REAL NOT NULL);
+            CREATE INDEX IF NOT EXISTS sensor_samples_idx ON sensor_samples(device, sensor, ts);
+            CREATE TABLE IF NOT EXISTS if_hourly (
+                device TEXT NOT NULL, ifname TEXT NOT NULL, ts INTEGER NOT NULL,
+                in_bps REAL, out_bps REAL, in_pps REAL, out_pps REAL, in_err REAL, out_err REAL,
+                PRIMARY KEY(device, ifname, ts));
+            CREATE TABLE IF NOT EXISTS dev_hourly (
+                device TEXT NOT NULL, ts INTEGER NOT NULL, cpu REAL, mem REAL, clients REAL,
+                up REAL NOT NULL, n INTEGER NOT NULL, PRIMARY KEY(device, ts));
+            CREATE TABLE IF NOT EXISTS sensor_hourly (
+                device TEXT NOT NULL, sensor TEXT NOT NULL, ts INTEGER NOT NULL, value REAL NOT NULL,
+                PRIMARY KEY(device, sensor, ts));
+            CREATE TABLE IF NOT EXISTS devices_meta (device TEXT PRIMARY KEY, first_seen INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS alerts (
+                device TEXT NOT NULL, key TEXT NOT NULL, severity TEXT NOT NULL, message TEXT NOT NULL,
+                since INTEGER NOT NULL, PRIMARY KEY(device, key));
             "#,
         )?;
-        Ok(Store { db: Mutex::new(db) })
+        // 0.0.3: packet counters on interface samples.
+        let has_pkts: bool = db
+            .prepare("SELECT 1 FROM pragma_table_info('if_samples') WHERE name = 'in_pkts'")?
+            .exists([])?;
+        if !has_pkts {
+            db.execute_batch("ALTER TABLE if_samples ADD COLUMN in_pkts INTEGER; ALTER TABLE if_samples ADD COLUMN out_pkts INTEGER;")?;
+        }
+        // Devices polled before 0.0.3: "first seen" is their oldest sample.
+        db.execute(
+            "INSERT INTO devices_meta(device, first_seen) SELECT device, MIN(ts) FROM dev_samples WHERE true GROUP BY device
+             ON CONFLICT(device) DO UPDATE SET first_seen = MIN(first_seen, excluded.first_seen)",
+            [],
+        )?;
+        Ok(Store { db: Mutex::new(db), raw_days: 30 })
+    }
+
+    /// How many days of raw samples `prune_samples` keeps; used to pick raw vs. hourly data.
+    pub fn with_raw_days(mut self, days: u32) -> Store {
+        self.raw_days = days.max(1) as i64;
+        self
+    }
+
+    fn hourly(&self, from: i64, to: i64) -> bool {
+        to - from > RAW_SPAN || from < now() - self.raw_days * 86400 + 3600
+    }
+
+    /// When this device was first polled.
+    pub fn first_seen(&self, device: &str) -> Result<Option<i64>> {
+        let db = self.db.lock().unwrap();
+        Ok(db.query_row("SELECT first_seen FROM devices_meta WHERE device=?1", [device], |r| r.get(0)).optional()?)
     }
 
     pub fn state(&self, device: &str) -> Result<Option<DeviceState>> {
@@ -137,6 +237,7 @@ impl Store {
         let prev = self.state(device)?;
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction()?;
+        tx.execute("INSERT OR IGNORE INTO devices_meta(device, first_seen) VALUES (?1, ?2)", params![device, ts])?;
         match result {
             Ok(snap) => {
                 tx.execute(
@@ -146,7 +247,7 @@ impl Store {
                 )?;
                 {
                     let mut st = tx.prepare_cached(
-                        "INSERT INTO if_samples(device, ifname, ts, in_oct, out_oct, in_err, out_err) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                        "INSERT INTO if_samples(device, ifname, ts, in_oct, out_oct, in_err, out_err, in_pkts, out_pkts) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
                     )?;
                     for i in &snap.interfaces {
                         if i.in_octets.is_none() && i.out_octets.is_none() {
@@ -159,8 +260,16 @@ impl Store {
                             i.in_octets.map(|v| v as i64),
                             i.out_octets.map(|v| v as i64),
                             i.in_errors.map(|v| v as i64),
-                            i.out_errors.map(|v| v as i64)
+                            i.out_errors.map(|v| v as i64),
+                            i.in_pkts.map(|v| v as i64),
+                            i.out_pkts.map(|v| v as i64)
                         ])?;
+                    }
+                    let mut st = tx.prepare_cached("INSERT INTO sensor_samples(device, sensor, ts, value) VALUES (?1,?2,?3,?4)")?;
+                    for s in &snap.sensors {
+                        if let Some(v) = s.value.filter(|v| v.is_finite()) {
+                            st.execute(params![device, sensor_key(s), ts, v])?;
+                        }
                     }
                 }
                 let clients = if snap.clients.is_empty() { None } else { Some(snap.clients.len() as i64) };
@@ -205,8 +314,22 @@ impl Store {
                 }
             }
         }
+        sync_alerts(&tx, ts, device, &crate::alerts::evaluate(result))?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Active alerts, worst first.
+    pub fn alerts(&self, device: Option<&str>) -> Result<Vec<ActiveAlert>> {
+        let db = self.db.lock().unwrap();
+        let mut st = db.prepare(
+            "SELECT device, key, severity, message, since FROM alerts WHERE (?1 IS NULL OR device=?1)
+             ORDER BY severity = 'critical' DESC, since DESC",
+        )?;
+        let v = st
+            .query_map([device], |r| Ok(ActiveAlert { device: r.get(0)?, key: r.get(1)?, severity: r.get(2)?, message: r.get(3)?, since: r.get(4)? }))?
+            .collect::<Result<_, _>>()?;
+        Ok(v)
     }
 
     pub fn event(&self, device: &str, severity: &str, message: &str) -> Result<()> {
@@ -214,51 +337,174 @@ impl Store {
         ev(&db, now(), device, severity, message)
     }
 
-    pub fn port_rates(&self, device: &str, ifname: &str, since: i64) -> Result<Vec<RatePoint>> {
+    /// In/out rates of one port between `from` and `to` (unix seconds).
+    pub fn port_rates(&self, device: &str, ifname: &str, from: i64, to: i64) -> Result<Vec<RatePoint>> {
+        let pts = self.port_rates_full(device, ifname, from, to)?;
+        Ok(thin(pts, from, to, MAX_POINTS, |p| p.ts, avg_rates))
+    }
+
+    fn port_rates_full(&self, device: &str, ifname: &str, from: i64, to: i64) -> Result<Vec<RatePoint>> {
         let db = self.db.lock().unwrap();
+        if self.hourly(from, to) {
+            let mut st = db.prepare(
+                "SELECT ts, in_bps, out_bps, in_pps, out_pps, in_err, out_err FROM if_hourly
+                 WHERE device=?1 AND ifname=?2 AND ts>=?3 AND ts<=?4 ORDER BY ts",
+            )?;
+            let v = st
+                .query_map(params![device, ifname, from, to], |r| {
+                    let f = |i| r.get::<_, Option<f64>>(i).map(|v| v.unwrap_or(0.0));
+                    Ok(RatePoint { ts: r.get(0)?, in_bps: f(1)?, out_bps: f(2)?, in_pps: f(3)?, out_pps: f(4)?, in_err: f(5)?, out_err: f(6)? })
+                })?
+                .collect::<Result<_, _>>()?;
+            return Ok(v);
+        }
         let mut st = db.prepare(
-            "SELECT ts, in_oct, out_oct, in_err, out_err FROM if_samples WHERE device=?1 AND ifname=?2 AND ts>=?3 ORDER BY ts",
+            "SELECT ts, in_oct, out_oct, in_err, out_err, in_pkts, out_pkts FROM if_samples
+             WHERE device=?1 AND ifname=?2 AND ts>=?3 AND ts<=?4 ORDER BY ts",
         )?;
-        let rows: Vec<(i64, Option<i64>, Option<i64>, Option<i64>, Option<i64>)> = st
-            .query_map(params![device, ifname, since], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
-            .collect::<Result<_, _>>()?;
+        let rows: Vec<IfRow> = st.query_map(params![device, ifname, from, to], if_row)?.collect::<Result<_, _>>()?;
         Ok(rates(&rows))
     }
 
-    pub fn dev_series(&self, device: &str, since: i64) -> Result<Vec<DevPoint>> {
+    /// Summed traffic of the given ports (the device's "overall traffic").
+    pub fn traffic(&self, device: &str, ifnames: &[String], from: i64, to: i64) -> Result<Vec<RatePoint>> {
+        let mut acc: std::collections::BTreeMap<i64, RatePoint> = Default::default();
+        for n in ifnames {
+            for p in self.port_rates_full(device, n, from, to)? {
+                let e = acc.entry(p.ts).or_insert_with(|| RatePoint { ts: p.ts, ..Default::default() });
+                e.in_bps += p.in_bps;
+                e.out_bps += p.out_bps;
+                e.in_pps += p.in_pps;
+                e.out_pps += p.out_pps;
+                e.in_err += p.in_err;
+                e.out_err += p.out_err;
+            }
+        }
+        Ok(thin(acc.into_values().collect(), from, to, MAX_POINTS, |p| p.ts, avg_rates))
+    }
+
+    pub fn dev_series(&self, device: &str, from: i64, to: i64) -> Result<Vec<DevPoint>> {
         let db = self.db.lock().unwrap();
-        let mut st = db.prepare("SELECT ts, cpu, mem, clients, up FROM dev_samples WHERE device=?1 AND ts>=?2 ORDER BY ts")?;
-        let v = st
-            .query_map(params![device, since], |r| {
+        let sql = if self.hourly(from, to) {
+            "SELECT ts, cpu, mem, clients, up FROM dev_hourly WHERE device=?1 AND ts>=?2 AND ts<=?3 ORDER BY ts"
+        } else {
+            "SELECT ts, cpu, mem, clients, up FROM dev_samples WHERE device=?1 AND ts>=?2 AND ts<=?3 ORDER BY ts"
+        };
+        let mut st = db.prepare(sql)?;
+        let v: Vec<DevPoint> = st
+            .query_map(params![device, from, to], |r| {
                 Ok(DevPoint { ts: r.get(0)?, cpu: r.get(1)?, mem: r.get(2)?, clients: r.get(3)?, up: r.get(4)? })
             })?
             .collect::<Result<_, _>>()?;
-        Ok(v)
+        Ok(thin(v, from, to, MAX_POINTS, |p| p.ts, |b| DevPoint {
+            ts: b.last().unwrap().ts,
+            cpu: mean(b.iter().filter_map(|p| p.cpu)),
+            mem: mean(b.iter().filter_map(|p| p.mem)),
+            clients: mean(b.iter().filter_map(|p| p.clients)),
+            up: mean(b.iter().map(|p| p.up)).unwrap_or(0.0),
+        }))
     }
 
-    /// Latest in/out bps per interface (from the last two samples).
-    pub fn current_rates(&self, device: &str) -> Result<std::collections::HashMap<String, (f64, f64)>> {
+    pub fn sensor_series(&self, device: &str, sensor: &str, from: i64, to: i64, points: usize) -> Result<Vec<ValuePoint>> {
+        let db = self.db.lock().unwrap();
+        let sql = if self.hourly(from, to) {
+            "SELECT ts, value FROM sensor_hourly WHERE device=?1 AND sensor=?2 AND ts>=?3 AND ts<=?4 ORDER BY ts"
+        } else {
+            "SELECT ts, value FROM sensor_samples WHERE device=?1 AND sensor=?2 AND ts>=?3 AND ts<=?4 ORDER BY ts"
+        };
+        let mut st = db.prepare(sql)?;
+        let v: Vec<ValuePoint> =
+            st.query_map(params![device, sensor, from, to], |r| Ok(ValuePoint { ts: r.get(0)?, v: r.get(1)? }))?.collect::<Result<_, _>>()?;
+        Ok(thin(v, from, to, points, |p| p.ts, |b| ValuePoint { ts: b.last().unwrap().ts, v: mean(b.iter().map(|p| p.v)).unwrap_or(0.0) }))
+    }
+
+    /// Daily reachability for the last `days` days (24-hour windows ending now).
+    pub fn availability(&self, device: &str, days: i64) -> Result<Availability> {
+        let end = now();
+        let from = end - days * 86400;
+        let db = self.db.lock().unwrap();
+        let rolled: i64 = db.query_row("SELECT value FROM meta WHERE key='rollup_until'", [], |r| r.get(0)).optional()?.unwrap_or(0);
+        // (ts, up fraction, weight)
+        let mut pts: Vec<(i64, f64, f64)> = Vec::new();
+        {
+            let mut st = db.prepare("SELECT ts, up, n FROM dev_hourly WHERE device=?1 AND ts>=?2 AND ts<?3")?;
+            for r in st.query_map(params![device, from, rolled], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? as f64)))? {
+                pts.push(r?);
+            }
+            let mut st = db.prepare("SELECT ts, up FROM dev_samples WHERE device=?1 AND ts>=?2")?;
+            for r in st.query_map(params![device, from.max(rolled)], |r| Ok((r.get(0)?, r.get::<_, f64>(1)?, 1.0)))? {
+                pts.push(r?);
+            }
+        }
+        let mut sum = vec![(0.0f64, 0.0f64); days as usize];
+        for (ts, up, w) in &pts {
+            let i = ((ts - from) / 86400).clamp(0, days - 1) as usize;
+            sum[i].0 += up * w;
+            sum[i].1 += w;
+        }
+        let (tu, tw) = sum.iter().fold((0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1));
+        Ok(Availability {
+            pct: (tw > 0.0).then(|| tu / tw * 100.0),
+            days: sum
+                .iter()
+                .enumerate()
+                .map(|(i, (u, w))| DayAvail { ts: from + i as i64 * 86400, pct: (*w > 0.0).then(|| u / w * 100.0) })
+                .collect(),
+        })
+    }
+
+    /// Roll completed hours of raw samples up into the hourly tables, which outlive the
+    /// raw samples so graphs can reach back years. Safe to call repeatedly.
+    pub fn rollup(&self) -> Result<usize> {
+        let mut db = self.db.lock().unwrap();
+        let end = now() / 3600 * 3600;
+        let done: Option<i64> = db.query_row("SELECT value FROM meta WHERE key='rollup_until'", [], |r| r.get(0)).optional()?;
+        let mut h = match done {
+            Some(d) => d,
+            None => db
+                .query_row("SELECT MIN(ts) FROM dev_samples", [], |r| r.get::<_, Option<i64>>(0))?
+                .map(|t| t / 3600 * 3600)
+                .unwrap_or(end),
+        };
+        let mut n = 0;
+        // Bound the work per call; a long backlog is worked off over several calls.
+        while h < end && n < 24 * 14 {
+            let tx = db.transaction()?;
+            rollup_hour(&tx, h)?;
+            h += 3600;
+            n += 1;
+            tx.execute("INSERT INTO meta(key, value) VALUES ('rollup_until', ?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [h])?;
+            tx.commit()?;
+        }
+        Ok(n)
+    }
+
+    /// Latest rates per interface (from the last two samples within the last hour).
+    pub fn current_rates(&self, device: &str) -> Result<std::collections::HashMap<String, RatePoint>> {
         let db = self.db.lock().unwrap();
         let mut st = db.prepare(
-            "SELECT ifname, ts, in_oct, out_oct FROM if_samples WHERE device=?1 AND ts >= (SELECT MAX(ts) FROM if_samples WHERE device=?1) - 3600 ORDER BY ifname, ts",
+            "SELECT ifname, ts, in_oct, out_oct, in_err, out_err, in_pkts, out_pkts FROM if_samples
+             WHERE device=?1 AND ts >= (SELECT MAX(ts) FROM if_samples WHERE device=?1) - 3600 ORDER BY ifname, ts",
         )?;
-        let rows: Vec<(String, i64, Option<i64>, Option<i64>)> =
-            st.query_map([device], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<Result<_, _>>()?;
+        let rows: Vec<(String, IfRow)> = st
+            .query_map([device], |r| {
+                Ok((r.get(0)?, IfRow { ts: r.get(1)?, in_oct: r.get(2)?, out_oct: r.get(3)?, in_err: r.get(4)?, out_err: r.get(5)?, in_pkts: r.get(6)?, out_pkts: r.get(7)? }))
+            })?
+            .collect::<Result<_, _>>()?;
         let mut out = std::collections::HashMap::new();
         for w in rows.windows(2) {
-            let (a, b) = (&w[0], &w[1]);
-            if a.0 != b.0 {
+            if w[0].0 != w[1].0 {
                 continue;
             }
-            let dt = (b.1 - a.1) as f64;
-            if dt <= 0.0 {
-                continue;
+            let pair = [w[0].1.clone(), w[1].1.clone()];
+            match rates(&pair).pop() {
+                Some(p) => {
+                    out.insert(w[1].0.clone(), p);
+                }
+                None => {
+                    out.remove(&w[1].0);
+                }
             }
-            let r = |x: Option<i64>, y: Option<i64>| match (x, y) {
-                (Some(x), Some(y)) if y >= x => (y - x) as f64 * 8.0 / dt,
-                _ => 0.0,
-            };
-            out.insert(b.0.clone(), (r(a.2, b.2), r(a.3, b.3)));
         }
         Ok(out)
     }
@@ -373,15 +619,58 @@ impl Store {
         Ok(v)
     }
 
-    /// Drop time series and events older than `days`.
-    pub fn prune_samples(&self, days: u32) -> Result<()> {
+    /// Drop raw samples and events older than `days`, and hourly rollups older than
+    /// `history_days`.
+    pub fn prune_samples(&self, days: u32, history_days: u32) -> Result<()> {
         let cutoff = now() - days as i64 * 86400;
+        let hist = now() - history_days.max(days) as i64 * 86400;
         let db = self.db.lock().unwrap();
         db.execute("DELETE FROM if_samples WHERE ts < ?1", [cutoff])?;
         db.execute("DELETE FROM dev_samples WHERE ts < ?1", [cutoff])?;
+        db.execute("DELETE FROM sensor_samples WHERE ts < ?1", [cutoff])?;
         db.execute("DELETE FROM events WHERE ts < ?1", [cutoff])?;
+        db.execute("DELETE FROM if_hourly WHERE ts < ?1", [hist])?;
+        db.execute("DELETE FROM dev_hourly WHERE ts < ?1", [hist])?;
+        db.execute("DELETE FROM sensor_hourly WHERE ts < ?1", [hist])?;
         Ok(())
     }
+}
+
+/// Replace a device's active alert set, logging an event for each alert that starts or
+/// clears. Reachability already has its own events, so `device_down` is silent here.
+fn sync_alerts(db: &Connection, ts: i64, device: &str, now_active: &[crate::alerts::Alert]) -> Result<()> {
+    let old: Vec<(String, String, String)> = {
+        let mut st = db.prepare("SELECT key, severity, message FROM alerts WHERE device=?1")?;
+        st.query_map([device], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?
+    };
+    for (key, _, msg) in &old {
+        if !now_active.iter().any(|a| &a.key == key) {
+            db.execute("DELETE FROM alerts WHERE device=?1 AND key=?2", params![device, key])?;
+            if key != "device_down" {
+                ev(db, ts, device, "ok", &format!("recovered: {msg}"))?;
+            }
+        }
+    }
+    for a in now_active {
+        match old.iter().find(|o| o.0 == a.key) {
+            None => {
+                db.execute(
+                    "INSERT INTO alerts(device, key, severity, message, since) VALUES (?1,?2,?3,?4,?5)",
+                    params![device, a.key, a.severity, a.message, ts],
+                )?;
+                if a.key != "device_down" {
+                    ev(db, ts, device, a.severity, &format!("alert: {}", a.message))?;
+                }
+            }
+            Some(o) => {
+                if o.1 != a.severity && a.key != "device_down" {
+                    ev(db, ts, device, a.severity, &format!("alert now {}: {}", a.severity, a.message))?;
+                }
+                db.execute("UPDATE alerts SET severity=?3, message=?4 WHERE device=?1 AND key=?2", params![device, a.key, a.severity, a.message])?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn ev(db: &Connection, ts: i64, device: &str, sev: &str, msg: &str) -> Result<()> {
@@ -389,12 +678,106 @@ fn ev(db: &Connection, ts: i64, device: &str, sev: &str, msg: &str) -> Result<()
     Ok(())
 }
 
+/// Stable key for a sensor's history: "class:name".
+pub fn sensor_key(s: &crate::model::Sensor) -> String {
+    format!("{}:{}", s.class, s.name)
+}
+
+fn if_row(r: &rusqlite::Row) -> rusqlite::Result<IfRow> {
+    Ok(IfRow { ts: r.get(0)?, in_oct: r.get(1)?, out_oct: r.get(2)?, in_err: r.get(3)?, out_err: r.get(4)?, in_pkts: r.get(5)?, out_pkts: r.get(6)? })
+}
+
+fn rollup_hour(db: &Connection, h: i64) -> Result<()> {
+    let to = h + 3600;
+    // Interfaces: rates need the sample before the hour too.
+    let mut st = db.prepare(
+        "SELECT device, ifname, ts, in_oct, out_oct, in_err, out_err, in_pkts, out_pkts FROM if_samples
+         WHERE ts >= ?1 AND ts < ?2 ORDER BY device, ifname, ts",
+    )?;
+    let rows: Vec<(String, String, IfRow)> = st
+        .query_map(params![h - 3600, to], |r| {
+            Ok((r.get(0)?, r.get(1)?, IfRow { ts: r.get(2)?, in_oct: r.get(3)?, out_oct: r.get(4)?, in_err: r.get(5)?, out_err: r.get(6)?, in_pkts: r.get(7)?, out_pkts: r.get(8)? }))
+        })?
+        .collect::<Result<_, _>>()?;
+    let mut ins = db.prepare_cached(
+        "INSERT OR REPLACE INTO if_hourly(device, ifname, ts, in_bps, out_bps, in_pps, out_pps, in_err, out_err) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+    )?;
+    let mut i = 0;
+    while i < rows.len() {
+        let mut j = i;
+        while j < rows.len() && rows[j].0 == rows[i].0 && rows[j].1 == rows[i].1 {
+            j += 1;
+        }
+        let group: Vec<IfRow> = rows[i..j]
+            .iter()
+            .map(|(_, _, r)| IfRow { ts: r.ts, in_oct: r.in_oct, out_oct: r.out_oct, in_err: r.in_err, out_err: r.out_err, in_pkts: r.in_pkts, out_pkts: r.out_pkts })
+            .collect();
+        // keep only the sample just before the hour plus the hour itself
+        let first = group.iter().rposition(|r| r.ts < h).unwrap_or(0);
+        let pts: Vec<RatePoint> = rates(&group[first..]).into_iter().filter(|p| p.ts >= h).collect();
+        if !pts.is_empty() {
+            let a = avg_rates(&pts);
+            ins.execute(params![rows[i].0, rows[i].1, h, a.in_bps, a.out_bps, a.in_pps, a.out_pps, a.in_err, a.out_err])?;
+        }
+        i = j;
+    }
+    db.execute(
+        "INSERT OR REPLACE INTO dev_hourly(device, ts, cpu, mem, clients, up, n)
+         SELECT device, ?1, AVG(cpu), AVG(mem), AVG(clients), AVG(up), COUNT(*) FROM dev_samples
+         WHERE ts >= ?1 AND ts < ?2 GROUP BY device",
+        params![h, to],
+    )?;
+    db.execute(
+        "INSERT OR REPLACE INTO sensor_hourly(device, sensor, ts, value)
+         SELECT device, sensor, ?1, AVG(value) FROM sensor_samples WHERE ts >= ?1 AND ts < ?2 GROUP BY device, sensor",
+        params![h, to],
+    )?;
+    Ok(())
+}
+
+fn mean(it: impl Iterator<Item = f64>) -> Option<f64> {
+    let (s, n) = it.fold((0.0, 0usize), |a, v| (a.0 + v, a.1 + 1));
+    (n > 0).then(|| s / n as f64)
+}
+
+fn avg_rates(b: &[RatePoint]) -> RatePoint {
+    let n = b.len().max(1) as f64;
+    let mut a = RatePoint { ts: b.last().map(|p| p.ts).unwrap_or(0), ..Default::default() };
+    for p in b {
+        a.in_bps += p.in_bps / n;
+        a.out_bps += p.out_bps / n;
+        a.in_pps += p.in_pps / n;
+        a.out_pps += p.out_pps / n;
+        a.in_err += p.in_err / n;
+        a.out_err += p.out_err / n;
+    }
+    a
+}
+
+/// Thin a time-ordered series to at most `n` points by averaging equal-width time buckets.
+fn thin<T>(v: Vec<T>, from: i64, to: i64, n: usize, ts: impl Fn(&T) -> i64, avg: impl Fn(&[T]) -> T) -> Vec<T> {
+    if v.len() <= n || n == 0 {
+        return v;
+    }
+    let span = (to - from).max(1) as i128;
+    let mut out = Vec::with_capacity(n);
+    let mut start = 0;
+    let bucket = |t: i64| (t - from) as i128 * n as i128 / span;
+    for i in 1..=v.len() {
+        if i == v.len() || bucket(ts(&v[i])) != bucket(ts(&v[start])) {
+            out.push(avg(&v[start..i]));
+            start = i;
+        }
+    }
+    out
+}
+
 /// Counter samples to per-second rates (bits/s for octets). Resets/wraps are skipped.
-fn rates(rows: &[(i64, Option<i64>, Option<i64>, Option<i64>, Option<i64>)]) -> Vec<RatePoint> {
+fn rates(rows: &[IfRow]) -> Vec<RatePoint> {
     rows.windows(2)
         .filter_map(|w| {
             let (a, b) = (&w[0], &w[1]);
-            let dt = (b.0 - a.0) as f64;
+            let dt = (b.ts - a.ts) as f64;
             if dt <= 0.0 {
                 return None;
             }
@@ -404,11 +787,13 @@ fn rates(rows: &[(i64, Option<i64>, Option<i64>, Option<i64>, Option<i64>)]) -> 
                 _ => Some(0.0),
             };
             Some(RatePoint {
-                ts: b.0,
-                in_bps: d(a.1, b.1)? * 8.0,
-                out_bps: d(a.2, b.2)? * 8.0,
-                in_err: d(a.3, b.3).unwrap_or(0.0),
-                out_err: d(a.4, b.4).unwrap_or(0.0),
+                ts: b.ts,
+                in_bps: d(a.in_oct, b.in_oct)? * 8.0,
+                out_bps: d(a.out_oct, b.out_oct)? * 8.0,
+                in_pps: d(a.in_pkts, b.in_pkts).unwrap_or(0.0),
+                out_pps: d(a.out_pkts, b.out_pkts).unwrap_or(0.0),
+                in_err: d(a.in_err, b.in_err).unwrap_or(0.0),
+                out_err: d(a.out_err, b.out_err).unwrap_or(0.0),
             })
         })
         .collect()
@@ -424,10 +809,55 @@ mod tests {
 
     #[test]
     fn rate_math() {
-        let r = rates(&[(0, Some(0), Some(0), Some(0), Some(0)), (10, Some(1250), Some(2500), Some(0), Some(0)), (20, Some(10), Some(10), Some(0), Some(0))]);
+        let row = |ts, i, o, p| IfRow { ts, in_oct: Some(i), out_oct: Some(o), in_err: Some(0), out_err: Some(0), in_pkts: Some(p), out_pkts: None };
+        let r = rates(&[row(0, 0, 0, 0), row(10, 1250, 2500, 50), row(20, 10, 10, 60)]);
         assert_eq!(r.len(), 1); // second interval is a counter reset
         assert_eq!(r[0].in_bps, 1000.0);
         assert_eq!(r[0].out_bps, 2000.0);
+        assert_eq!(r[0].in_pps, 5.0);
+    }
+
+    #[test]
+    fn thinning() {
+        let v: Vec<ValuePoint> = (0..1000).map(|i| ValuePoint { ts: i, v: 1.0 }).collect();
+        let t = thin(v, 0, 1000, 100, |p| p.ts, |b| ValuePoint { ts: b[0].ts, v: b.len() as f64 });
+        assert_eq!(t.len(), 100);
+        assert!(t.iter().all(|p| p.v == 10.0));
+    }
+
+    #[test]
+    fn rollup_and_availability() {
+        let s = tmp();
+        let h = (now() / 3600 - 3) * 3600;
+        {
+            let db = s.db.lock().unwrap();
+            for k in 0..12 {
+                let ts = h + k * 300;
+                db.execute(
+                    "INSERT INTO if_samples(device, ifname, ts, in_oct, out_oct, in_pkts, out_pkts) VALUES ('sw','g1',?1,?2,?3,?4,?4)",
+                    params![ts, k * 300 * 1000, k * 300 * 500, k * 300 * 10],
+                )
+                .unwrap();
+                db.execute("INSERT INTO dev_samples(device, ts, cpu, up) VALUES ('sw', ?1, 10, ?2)", params![ts, (k % 4 != 0) as i64]).unwrap();
+                db.execute("INSERT INTO sensor_samples(device, sensor, ts, value) VALUES ('sw','temperature:cpu',?1,40)", [ts]).unwrap();
+            }
+        }
+        assert!(s.rollup().unwrap() >= 3);
+        assert_eq!(s.rollup().unwrap(), 0, "nothing left to roll up");
+        let db = s.db.lock().unwrap();
+        let (bps, pps): (f64, f64) = db.query_row("SELECT in_bps, in_pps FROM if_hourly WHERE ts=?1", [h], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(bps.round(), 8000.0);
+        assert_eq!(pps.round(), 10.0);
+        let up: f64 = db.query_row("SELECT up FROM dev_hourly WHERE ts=?1", [h], |r| r.get(0)).unwrap();
+        assert_eq!(up, 0.75);
+        drop(db);
+        let a = s.availability("sw", 90).unwrap();
+        assert_eq!(a.days.len(), 90);
+        assert_eq!(a.pct.map(|p| p.round()), Some(75.0));
+        // 2-week range comes from the hourly table
+        let long = s.port_rates("sw", "g1", now() - 14 * 86400, now()).unwrap();
+        assert_eq!(long.len(), 1);
+        assert_eq!(s.sensor_series("sw", "temperature:cpu", now() - 14 * 86400, now(), 100).unwrap()[0].v, 40.0);
     }
 
     #[test]

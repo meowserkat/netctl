@@ -41,7 +41,12 @@ pub struct Node {
     pub driver: Box<dyn Driver>,
     pub snmp: Option<SnmpClient>,
     pub cli: Option<CliOps>,
+    /// Slow-changing SNMP data (inventory, VLANs), refreshed every few hours.
+    discovery: tokio::sync::Mutex<Option<(std::time::Instant, Discovery)>>,
 }
+
+type Discovery = (Vec<crate::model::InventoryItem>, Vec<crate::model::Vlan>);
+const DISCOVERY_TTL: Duration = Duration::from_secs(6 * 3600);
 
 impl Node {
     pub fn new(cfg: DeviceConfig) -> Result<Node> {
@@ -71,7 +76,7 @@ impl Node {
             tracing::error!("{}: {e:#}", cfg.name);
             Box::new(generic::Failed(format!("{e:#}")))
         });
-        Ok(Node { cfg, driver, snmp, cli })
+        Ok(Node { cfg, driver, snmp, cli, discovery: tokio::sync::Mutex::new(None) })
     }
 
     pub fn capabilities(&self) -> Vec<String> {
@@ -101,6 +106,35 @@ impl Node {
         let (d, s) = tokio::join!(drv, snmp);
         let d = d.unwrap_or_else(|_| Err(anyhow::anyhow!("driver poll timed out")));
         let s = s.map(|r| r.unwrap_or_else(|_| Err(anyhow::anyhow!("SNMP poll timed out"))));
+        let snmp_ok = matches!(s, Some(Ok(_)));
+        let mut snap = self.combine(d, s)?;
+        if snmp_ok {
+            let (inv, vlans) = self.discovery().await;
+            if snap.inventory.is_empty() {
+                snap.inventory = inv;
+            }
+            if snap.vlans.is_empty() {
+                snap.vlans = vlans;
+            }
+        }
+        Ok(snap)
+    }
+
+    /// Inventory and VLANs change rarely; walk them at most every few hours.
+    async fn discovery(&self) -> Discovery {
+        let Some(snmp) = &self.snmp else { return Default::default() };
+        let mut cache = self.discovery.lock().await;
+        if let Some((at, d)) = cache.as_ref() {
+            if at.elapsed() < DISCOVERY_TTL {
+                return d.clone();
+            }
+        }
+        let d = tokio::time::timeout(Duration::from_secs(120), snmp.discover()).await.unwrap_or_default();
+        *cache = Some((std::time::Instant::now(), d.clone()));
+        d
+    }
+
+    fn combine(&self, d: Result<Snapshot>, s: Option<Result<Snapshot>>) -> Result<Snapshot> {
         match (d, s) {
             (Ok(mut a), Some(Ok(b))) => {
                 a.merge(b);

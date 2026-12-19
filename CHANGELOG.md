@@ -6,6 +6,32 @@ and **Known limitations** so nothing is undocumented.
 
 ---
 
+## 0.0.3 — 2026-12-19
+
+LibreNMS-style device detail and dashboards.
+
+### Added
+- **Device overview like LibreNMS:** system table (system name, address, hardware, OS, serial, SNMP object ID, contact, location, device added, last polled, uptime), overall traffic graph with in above and out below the axis, port summary (total, up, down, disabled) with every port listed, a 90-day availability bar with % reachable, processor and memory graphs with a bar per CPU core and memory pool, storage bars, health badges (temperature, fans, power, voltage), PoE use, active alerts and recent events.
+- **CPU, memory and traffic sparklines** in every device page header.
+- **New device tabs:** Graphs (traffic, packets, errors, CPU, memory, clients and availability, each shown at all nine ranges at once and large for the one you pick), Health (every sensor with a 24-hour trend; click for its history), VLANs, Inventory (chassis, modules, PSUs, fans and transceivers as a tree), ARP table, Alerts and Logs. Tabs with nothing to show are hidden.
+- **Detailed ports table:** status, last change, speed, duplex, VLAN, in/out rate, packets per second, error rate, error totals, media type, MAC, IP and PoE; sortable columns and an up/down/disabled/with-errors filter. Port graphs now include packets and errors.
+- **Ports page** listing every port of every device, and an **Alerts page**.
+- **Dashboard widgets:** availability map (a tile per device), busiest devices by CPU, memory use, top ports by traffic, active alerts.
+- **Graph ranges** 6 h, 24 h, 48 h, 1 week, 2 weeks, 1 month, 2 months, 1 year and 2 years, plus a custom From/To. The time axis now covers the whole range you picked.
+- **Built-in alert rules,** checked on every poll: device unreachable, a processor or memory pool at 90%+, storage at 90% (warning) or 95% (critical), a sensor in warning or critical state, a managed AP or switch offline, PoE draw at 90% of budget. Each alert logs an event when it starts and when it clears.
+- **More SNMP data:** sysContact and sysLocation; per-core CPU (Cisco, Fortinet, HOST-RESOURCES); memory pools (Cisco, Fortinet, HOST-RESOURCES); storage; ENTITY-SENSOR, Cisco entity sensor and environment monitor, Fortinet hardware and LM-SENSORS readings; PoE status and budget; ENTITY-MIB inventory; VLAN names (Q-BRIDGE, Cisco VTP); ARP; port type, duplex, last change and unicast packet counters. Inventory and VLANs are refreshed every 6 hours.
+- **Long-term history:** completed hours are rolled up into hourly tables kept for `history_days` (default 730), so graphs reach back 2 years and availability 90 days while raw samples still expire after `retention_days`. Long graphs are thinned to about 600 points.
+- API: `/api/devices/{name}/traffic`, `/availability`, `/sensor`, `/sparks`, `/api/ports`, `/api/alerts`; series endpoints accept `from`/`to` (unix seconds) as well as `hours`.
+
+### Changed
+- Uptime comes from the host (HOST-RESOURCES `hrSystemUptime`) when the device reports it, so it no longer resets when only the SNMP agent restarts.
+- The database is upgraded in place on first start (new tables and packet columns); "device added" for existing devices is their oldest stored sample.
+
+### Known limitations
+- Alert thresholds are fixed; custom rules and notifications (email, Slack) are not there yet.
+- Sensor thresholds come from the device's own status; netctl does not set its own limits per sensor.
+- Hourly history starts when 0.0.3 first runs, plus whatever raw samples (up to `retention_days`) were already stored.
+
 ## 0.0.2 — 2026-12-19
 
 ### Added

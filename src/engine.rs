@@ -37,7 +37,7 @@ impl Engine {
         std::fs::create_dir_all(&cfg.server.data_dir).with_context(|| format!("creating {}", cfg.server.data_dir.display()))?;
         crate::ssh::init_known_hosts(&cfg.server.data_dir);
         crate::crypto::init(&cfg.server.data_dir)?;
-        let store = Arc::new(Store::open(&cfg.server.data_dir.join("netctl.db"))?);
+        let store = Arc::new(Store::open(&cfg.server.data_dir.join("netctl.db"))?.with_raw_days(cfg.server.retention_days));
         let mut nodes = BTreeMap::new();
         for d in &cfg.devices {
             let node = Node::new(d.clone()).with_context(|| format!("device {}", d.name))?;
@@ -332,7 +332,18 @@ impl Engine {
             let mut tick = tokio::time::interval(Duration::from_secs(3600));
             loop {
                 tick.tick().await;
-                if let Err(e) = me.store.prune_samples(me.cfg.server.retention_days) {
+                // Roll up before pruning so no raw hour is lost.
+                loop {
+                    match me.store.rollup() {
+                        Ok(n) if n > 0 => tokio::task::yield_now().await,
+                        Ok(_) => break,
+                        Err(e) => {
+                            tracing::warn!("rolling up samples: {e:#}");
+                            break;
+                        }
+                    }
+                }
+                if let Err(e) = me.store.prune_samples(me.cfg.server.retention_days, me.cfg.server.history_days) {
                     tracing::warn!("pruning samples: {e:#}");
                 }
                 for name in me.names() {

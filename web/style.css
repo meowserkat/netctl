@@ -214,3 +214,101 @@ dialog .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top
 .small { font-size: 12px; margin-top: 3px; }
 .fld.check { padding-top: 26px; }
 label.inline { display: flex; align-items: center; gap: 8px; color: var(--text-primary); font-size: 14px; margin: 0; }
+
+/* 0.0.3: LibreNMS-style device detail and dashboard */
+.grid.three { grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); }
+.grid.devgrid { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: start; }
+@media (max-width: 1100px) { .grid.devgrid { grid-template-columns: minmax(0, 1fr); } }
+.small { font-size: 12px; }
+h2.sub { font-size: 13px; color: var(--text-secondary); font-weight: 500; margin: 12px 0 4px; }
+
+table.kv th { width: 34%; color: var(--text-secondary); font-weight: 400; font-size: 13px; white-space: normal; }
+table.kv td, table.kv th { padding: 5px 8px; }
+
+.devhead .toolbar { margin-bottom: 6px; }
+.devsub { display: flex; justify-content: space-between; align-items: center; gap: 16px; flex-wrap: wrap; }
+.sparks { display: flex; gap: 18px; flex-wrap: wrap; }
+.hspark { display: flex; align-items: center; gap: 8px; font-variant-numeric: tabular-nums; }
+.hspark strong { min-width: 62px; text-align: right; font-weight: 600; font-size: 13px; }
+svg.spark { display: block; overflow: visible; }
+svg.spark .line { fill: none; stroke-width: 1.5; stroke-linejoin: round; }
+svg.spark .area { opacity: .12; }
+svg.spark .baseline { stroke: var(--axis); }
+svg.spark .marker { stroke: var(--surface-1); stroke-width: 1.5; }
+.badge.alert { background: var(--critical); color: #fff; }
+.badge.alert:hover { text-decoration: none; }
+
+.th-sort { all: unset; cursor: pointer; color: inherit; }
+.th-sort:hover { color: var(--text-primary); }
+.th-sort:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* usage bars */
+.ubar { margin: 8px 0; }
+.ubar-head { display: flex; justify-content: space-between; gap: 10px; font-size: 12.5px; margin-bottom: 3px; }
+.ubar-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ubar-val { color: var(--text-secondary); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.ubar-track { height: 8px; background: var(--grid); border-radius: 4px; overflow: hidden; }
+.ubar-track i { display: block; height: 100%; background: var(--series-1); border-radius: 4px; }
+.ubar.warn .ubar-track i { background: var(--warning); }
+.ubar.crit .ubar-track i { background: var(--critical); }
+.flag { display: inline-grid; place-items: center; width: 14px; height: 14px; border-radius: 50%; background: var(--warning); color: #191919; font-size: 10px; font-weight: 700; margin-right: 5px; vertical-align: 1px; }
+.ubar.crit .flag, .sbadge.critical .flag { background: var(--critical); color: #fff; }
+.toplist .toprow { display: block; color: inherit; }
+.toplist .toprow:hover { text-decoration: none; }
+.toplist .toprow:hover .ubar-name { text-decoration: underline; }
+
+/* availability map */
+.availmap { display: flex; flex-wrap: wrap; gap: 6px; }
+.am { display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border-radius: 6px; font-size: 12.5px; color: #fff; }
+.am:hover { text-decoration: none; filter: brightness(1.08); }
+.am.up { background: var(--good); }
+.am.down { background: var(--critical); }
+.am.warn { background: var(--warning); color: #191919; }
+.am.pending, .am.unknown { background: var(--surface-2); color: var(--text-secondary); }
+.am .icon { font-size: 11px; }
+.tile.alerting { border-color: var(--critical); }
+.tile.alerting .value { color: var(--critical); }
+
+/* ports summary */
+.pcounts { display: flex; gap: 16px; flex-wrap: wrap; margin-bottom: 10px; font-variant-numeric: tabular-nums; }
+.portlist { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 12.5px; }
+.pchip { display: inline-flex; align-items: center; gap: 5px; color: var(--text-primary); }
+a.pchip:hover { color: var(--accent); }
+.pchip .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--axis); flex: none; }
+.pchip.up .dot { background: var(--good); }
+.pchip.down .dot { background: var(--critical); }
+.pchip.disabled .dot { background: transparent; border: 1.5px solid var(--axis); }
+
+/* availability bar (one segment per day) */
+.availbar { display: flex; gap: 2px; height: 26px; margin: 4px 0 8px; }
+.availbar .seg { flex: 1; border-radius: 2px; min-width: 2px; }
+.seg.good { background: var(--good); }
+.seg.warn { background: var(--warning); }
+.seg.bad { background: var(--critical); }
+.seg.none { background: var(--grid); }
+.availlegend { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.availlegend .seg { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-left: 8px; }
+.availlegend .seg:first-child { margin-left: 0; }
+
+/* health badges */
+.hgroup { margin: 6px 0 10px; }
+.sbadges { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+.sbadge { display: inline-flex; align-items: center; gap: 6px; padding: 3px 8px; border-radius: 6px; background: var(--surface-2); font-size: 12.5px; }
+.sbadge .sname { color: var(--text-secondary); max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sbadge strong { font-variant-numeric: tabular-nums; }
+.sbadge.warning { box-shadow: inset 0 0 0 1.5px var(--warning); }
+.sbadge.critical { box-shadow: inset 0 0 0 1.5px var(--critical); }
+
+/* graphs page */
+.graphsel { flex-wrap: wrap; }
+.thumbs { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; }
+.thumb { display: flex; flex-direction: column; align-items: stretch; gap: 2px; padding: 6px; text-align: left; }
+.thumb.active { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+.thumb-chart { min-height: 60px; }
+.chart.mini .empty { font-size: 11px; }
+.tree { display: inline-block; }
+.grid { margin-bottom: 16px; }
+.grid > .card, .devgrid .card:last-child { margin-bottom: 0; }
+.devgrid > div > .card { margin-bottom: 16px; }
+.nowrap { white-space: nowrap; }
+td.num { white-space: nowrap; }

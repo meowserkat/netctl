@@ -21,7 +21,10 @@ pub struct ServerConfig {
     pub poll_interval_secs: u64,
     /// Concurrent device polls.
     pub poll_concurrency: usize,
+    /// Days of raw per-poll samples to keep.
     pub retention_days: u32,
+    /// Days of hourly rollups to keep (long-range graphs and availability).
+    pub history_days: u32,
     /// Env var holding the bearer token required by the HTTP API. If the variable is
     /// unset the server refuses to start unless `allow_no_auth = true`.
     pub api_token_env: String,
@@ -62,6 +65,7 @@ impl Default for ServerConfig {
             poll_interval_secs: 300,
             poll_concurrency: 16,
             retention_days: 30,
+            history_days: 730,
             api_token_env: "NETCTL_TOKEN".into(),
             allow_no_auth: false,
             backup: BackupPolicy::default(),

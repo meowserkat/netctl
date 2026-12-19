@@ -3,7 +3,7 @@
 //! "LibreNMS-style" baseline that API drivers enrich.
 
 use crate::config::{Secret, SnmpConfig};
-use crate::model::{DeviceFacts, Interface, Neighbor, Snapshot};
+use crate::model::{ArpEntry, DeviceFacts, Interface, InventoryItem, Neighbor, Poe, Processor, Sensor, Snapshot, Usage, Vlan};
 use anyhow::{Context, Result, anyhow, bail};
 use snmp2::{AsyncSession, Oid, Value, v3};
 use std::collections::BTreeMap;
@@ -258,23 +258,33 @@ impl SnmpClient {
 
     pub async fn collect(&self) -> Result<Snapshot> {
         let sys = self
-            .get(&[SYS_DESCR, SYS_OBJECT_ID, SYS_UPTIME, SYS_NAME])
+            .get(&[SYS_DESCR, SYS_OBJECT_ID, SYS_UPTIME, SYS_NAME, SYS_CONTACT, SYS_LOCATION])
             .await
             .context("SNMP system group")?;
         if sys.is_empty() {
             bail!("no SNMP response from {}", self.addr);
         }
-        let s = |k: &str| sys.get(k.trim_start_matches('.')).and_then(|v| v.as_string());
+        let s = |k: &str| sys.get(k.trim_start_matches('.')).and_then(|v| v.as_string()).filter(|x| !x.is_empty());
         let sys_oid = sys.get(SYS_OBJECT_ID).and_then(|v| match v {
             SVal::Oid(o) => Some(o.clone()),
             _ => None,
         });
         let enterprise = sys_oid.as_ref().and_then(|o| if o.starts_with(&[1, 3, 6, 1, 4, 1]) { o.get(6).copied() } else { None });
+        // Prefer the host's uptime (HOST-RESOURCES) over the SNMP agent's, which resets
+        // whenever the agent restarts. Asked separately: SNMPv1 fails a whole GET on one
+        // missing object.
+        let host_ticks = self.get(&[HR_SYSTEM_UPTIME]).await.ok().and_then(|m| m.get(HR_SYSTEM_UPTIME).and_then(|v| v.as_u64()));
+        // ifLastChange counts in the agent's sysUpTime, so keep that for port ages.
+        let agent_ticks = sys.get(SYS_UPTIME).and_then(|v| v.as_u64());
+        let uptime_ticks = host_ticks.filter(|t| *t > 0).or(agent_ticks);
         let mut facts = DeviceFacts {
             hostname: s(SYS_NAME),
             description: s(SYS_DESCR),
-            uptime_secs: sys.get(SYS_UPTIME).and_then(|v| v.as_u64()).map(|t| t / 100),
+            uptime_secs: uptime_ticks.map(|t| t / 100),
             vendor: enterprise.map(vendor_name),
+            object_id: sys_oid.as_ref().map(|o| format!(".{}", o.iter().map(|x| x.to_string()).collect::<Vec<_>>().join("."))),
+            contact: s(SYS_CONTACT),
+            location: s(SYS_LOCATION),
             ..Default::default()
         };
         if let Some(d) = &facts.description {
@@ -285,8 +295,10 @@ impl SnmpClient {
         let names = self.column(IF_NAME).await;
         let descr = self.column(IF_DESCR).await;
         let alias = self.column(IF_ALIAS).await;
+        let iftype = self.column(IF_TYPE).await;
         let admin = self.column(IF_ADMIN).await;
         let oper = self.column(IF_OPER).await;
+        let last_change = self.column(IF_LAST_CHANGE).await;
         let hspeed = self.column(IF_HIGH_SPEED).await;
         let speed = self.column(IF_SPEED).await;
         let mac = self.column(IF_PHYS).await;
@@ -296,9 +308,38 @@ impl SnmpClient {
             hc_in = self.column(IF_IN_OCTETS).await;
             hc_out = self.column(IF_OUT_OCTETS).await;
         }
+        let mut pk_in = self.column(IF_HC_IN_UCAST).await;
+        let mut pk_out = self.column(IF_HC_OUT_UCAST).await;
+        if pk_in.is_empty() {
+            pk_in = self.column(IF_IN_UCAST).await;
+            pk_out = self.column(IF_OUT_UCAST).await;
+        }
         let in_err = self.column(IF_IN_ERR).await;
         let out_err = self.column(IF_OUT_ERR).await;
+        let duplex = self.column(DOT3_DUPLEX).await;
         let pvid = self.column(DOT1Q_PVID).await; // keyed by bridge port; usually == ifIndex on switches
+
+        // IPv4 addresses per interface: ipAdEntIfIndex / ipAdEntNetMask, indexed by address.
+        let mut ips: BTreeMap<u32, String> = BTreeMap::new();
+        let masks: BTreeMap<Vec<u64>, SVal> = self.walk(IP_AD_MASK).await.unwrap_or_default().into_iter().collect();
+        for (idx, v) in self.walk(IP_AD_IFINDEX).await.unwrap_or_default() {
+            if idx.len() == 4 {
+                if let Some(ifi) = v.as_u64() {
+                    let prefix = masks.get(&idx).and_then(|m| match m {
+                        SVal::Ip(a) => Some(u32::from_be_bytes(*a).count_ones()),
+                        _ => None,
+                    });
+                    let ip = format!("{}.{}.{}.{}", idx[0], idx[1], idx[2], idx[3]);
+                    if ip.starts_with("127.") {
+                        continue;
+                    }
+                    ips.entry(ifi as u32).or_insert(match prefix {
+                        Some(p) => format!("{ip}/{p}"),
+                        None => ip,
+                    });
+                }
+            }
+        }
 
         let mut interfaces = Vec::new();
         let indices: std::collections::BTreeSet<u32> = descr.keys().chain(names.keys()).copied().collect();
@@ -309,46 +350,96 @@ impl SnmpClient {
                 .filter(|s| !s.is_empty())
                 .or_else(|| descr.get(&idx).and_then(|v| v.as_string()))
                 .unwrap_or_else(|| format!("if{idx}"));
+            let u = |m: &BTreeMap<u32, SVal>| m.get(&idx).and_then(|v| v.as_u64());
             interfaces.push(Interface {
                 name,
                 if_index: Some(idx),
                 description: alias.get(&idx).and_then(|v| v.as_string()).filter(|s| !s.is_empty()),
-                admin_up: admin.get(&idx).and_then(|v| v.as_u64()).map(|v| v == 1),
-                oper_up: oper.get(&idx).and_then(|v| v.as_u64()).map(|v| v == 1),
-                speed_mbps: hspeed
-                    .get(&idx)
-                    .and_then(|v| v.as_u64())
-                    .filter(|v| *v > 0)
-                    .or_else(|| speed.get(&idx).and_then(|v| v.as_u64()).map(|b| b / 1_000_000)),
+                admin_up: u(&admin).map(|v| v == 1),
+                oper_up: u(&oper).map(|v| v == 1),
+                speed_mbps: u(&hspeed).filter(|v| *v > 0).or_else(|| u(&speed).map(|b| b / 1_000_000)),
                 mac: mac.get(&idx).and_then(|v| match v {
                     SVal::Str(b) if b.len() == 6 => Some(hex_mac(b)),
                     _ => None,
                 }),
-                ip: None,
-                vlan: pvid.get(&idx).and_then(|v| v.as_u64()).map(|v| v as u16),
-                in_octets: hc_in.get(&idx).and_then(|v| v.as_u64()),
-                out_octets: hc_out.get(&idx).and_then(|v| v.as_u64()),
-                in_errors: in_err.get(&idx).and_then(|v| v.as_u64()),
-                out_errors: out_err.get(&idx).and_then(|v| v.as_u64()),
+                ip: ips.get(&idx).cloned(),
+                vlan: u(&pvid).map(|v| v as u16),
+                in_octets: u(&hc_in),
+                out_octets: u(&hc_out),
+                in_errors: u(&in_err),
+                out_errors: u(&out_err),
+                in_pkts: u(&pk_in),
+                out_pkts: u(&pk_out),
+                duplex: u(&duplex).and_then(|d| match d {
+                    2 => Some("half".to_string()),
+                    3 => Some("full".to_string()),
+                    _ => None,
+                }),
+                if_type: u(&iftype).map(if_type_name),
+                last_change_secs: match (agent_ticks, u(&last_change)) {
+                    (Some(up), Some(lc)) if lc <= up => Some((up - lc) / 100),
+                    _ => None,
+                },
+                poe_delivering: None,
             });
         }
 
-        // CPU / memory: vendor MIBs first, HOST-RESOURCES as fallback.
+        // Processors, memory and storage: vendor MIBs first, HOST-RESOURCES as fallback.
+        let mut processors = Vec::new();
+        let mut mempools = Vec::new();
+        let mut storage = Vec::new();
+        let ent_names = self.column(ENT_NAME).await;
         match enterprise {
             Some(9) => {
                 let cpu = self.column(CISCO_CPU_5MIN).await;
-                facts.cpu_pct = avg(cpu.values().filter_map(|v| v.as_u64()));
-                let m = self.get(&[CISCO_MEM_USED, CISCO_MEM_FREE]).await.unwrap_or_default();
-                if let (Some(u), Some(f)) = (m.get(CISCO_MEM_USED).and_then(|v| v.as_u64()), m.get(CISCO_MEM_FREE).and_then(|v| v.as_u64())) {
-                    if u + f > 0 {
-                        facts.mem_pct = Some(u as f64 * 100.0 / (u + f) as f64);
+                let phys = self.column(CISCO_CPU_PHYS).await;
+                for (idx, v) in &cpu {
+                    let name = phys
+                        .get(idx)
+                        .and_then(|p| p.as_u64())
+                        .and_then(|p| ent_names.get(&(p as u32)))
+                        .and_then(|n| n.as_string())
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or_else(|| format!("CPU {idx}"));
+                    if let Some(l) = v.as_u64() {
+                        processors.push(Processor { name, load_pct: l as f64 });
+                    }
+                }
+                let pool_names = self.column(CISCO_MEMPOOL_NAME).await;
+                let used = self.column(CISCO_MEMPOOL_USED).await;
+                let free = self.column(CISCO_MEMPOOL_FREE).await;
+                for (idx, n) in &pool_names {
+                    if let (Some(u), Some(f)) = (used.get(idx).and_then(|v| v.as_u64()), free.get(idx).and_then(|v| v.as_u64())) {
+                        mempools.push(Usage { name: n.as_string().unwrap_or_default(), used: u, total: u + f });
+                    }
+                }
+                if mempools.is_empty() {
+                    // CISCO-ENHANCED-MEMPOOL-MIB (IOS-XE); index entPhysicalIndex.poolIndex
+                    let names = self.walk(CEMP_NAME).await.unwrap_or_default();
+                    let used: BTreeMap<Vec<u64>, SVal> = self.walk(CEMP_USED).await.unwrap_or_default().into_iter().collect();
+                    let free: BTreeMap<Vec<u64>, SVal> = self.walk(CEMP_FREE).await.unwrap_or_default().into_iter().collect();
+                    for (idx, n) in names {
+                        if let (Some(u), Some(f)) = (used.get(&idx).and_then(|v| v.as_u64()), free.get(&idx).and_then(|v| v.as_u64())) {
+                            mempools.push(Usage { name: n.as_string().unwrap_or_default(), used: u, total: u + f });
+                        }
                     }
                 }
             }
             Some(12356) => {
-                let m = self.get(&[FG_CPU, FG_MEM, FG_SERIAL, FG_VERSION]).await.unwrap_or_default();
-                facts.cpu_pct = m.get(FG_CPU).and_then(|v| v.as_u64()).map(|v| v as f64);
-                facts.mem_pct = m.get(FG_MEM).and_then(|v| v.as_u64()).map(|v| v as f64);
+                let m = self.get(&[FG_CPU, FG_MEM, FG_MEM_CAP, FG_DISK_USED, FG_DISK_CAP, FG_SERIAL, FG_VERSION]).await.unwrap_or_default();
+                let g = |k: &str| m.get(k).and_then(|v| v.as_u64());
+                if let Some(c) = g(FG_CPU) {
+                    processors.push(Processor { name: "CPU".into(), load_pct: c as f64 });
+                }
+                if let (Some(pct), Some(cap_kb)) = (g(FG_MEM), g(FG_MEM_CAP)) {
+                    let total = cap_kb * 1024;
+                    mempools.push(Usage { name: "System memory".into(), used: total * pct / 100, total });
+                }
+                if let (Some(u), Some(c)) = (g(FG_DISK_USED), g(FG_DISK_CAP)) {
+                    if c > 0 {
+                        storage.push(Usage { name: "Disk".into(), used: u * 1024 * 1024, total: c * 1024 * 1024 });
+                    }
+                }
                 facts.serial = m.get(FG_SERIAL).and_then(|v| v.as_string());
                 if let Some(v) = m.get(FG_VERSION).and_then(|v| v.as_string()) {
                     facts.os_version = Some(v);
@@ -356,21 +447,52 @@ impl SnmpClient {
             }
             _ => {}
         }
-        if facts.cpu_pct.is_none() {
+        if processors.is_empty() {
             let loads = self.column(HR_PROC_LOAD).await;
-            facts.cpu_pct = avg(loads.values().filter_map(|v| v.as_u64()));
+            let dev_descr = self.column(HR_DEVICE_DESCR).await;
+            for (i, (idx, v)) in loads.iter().enumerate() {
+                if let Some(l) = v.as_u64() {
+                    let d = dev_descr.get(idx).and_then(|d| d.as_string()).filter(|d| !d.is_empty());
+                    processors.push(Processor {
+                        name: match d {
+                            Some(d) if loads.len() == 1 => d,
+                            _ => format!("Processor {}", i + 1),
+                        },
+                        load_pct: l as f64,
+                    });
+                }
+            }
         }
-        if facts.mem_pct.is_none() {
-            facts.mem_pct = self.hr_memory().await;
+        let (hr_mem, hr_disks) = self.hr_storage().await;
+        if mempools.is_empty() {
+            mempools = hr_mem;
         }
-        if facts.serial.is_none() {
-            let ser = self.walk(ENT_SERIAL).await.unwrap_or_default();
-            facts.serial = ser.into_iter().filter_map(|(_, v)| v.as_string()).find(|s| !s.is_empty());
+        if storage.is_empty() {
+            storage = hr_disks;
         }
-        if facts.model.is_none() {
-            let models = self.walk(ENT_MODEL).await.unwrap_or_default();
-            facts.model = models.into_iter().filter_map(|(_, v)| v.as_string()).find(|s| !s.is_empty());
+        facts.cpu_pct = (!processors.is_empty()).then(|| processors.iter().map(|p| p.load_pct).sum::<f64>() / processors.len() as f64);
+        let (mu, mt) = mempools.iter().fold((0u64, 0u64), |(u, t), m| (u + m.used, t + m.total));
+        if mt > 0 {
+            // The first pool is the main one on most platforms (Processor / Physical memory).
+            let main = &mempools[0];
+            facts.mem_pct = Some(if main.total > 0 { main.used as f64 * 100.0 / main.total as f64 } else { mu as f64 * 100.0 / mt as f64 });
         }
+
+        if facts.serial.is_none() || facts.model.is_none() {
+            // The chassis is usually the entity with the lowest index that has a serial/model.
+            if facts.serial.is_none() {
+                let ser = self.walk(ENT_SERIAL).await.unwrap_or_default();
+                facts.serial = ser.into_iter().filter_map(|(_, v)| v.as_string()).find(|s| !s.is_empty());
+            }
+            if facts.model.is_none() {
+                let models = self.walk(ENT_MODEL).await.unwrap_or_default();
+                facts.model = models.into_iter().filter_map(|(_, v)| v.as_string()).find(|s| !s.is_empty());
+            }
+        }
+
+        let sensors = self.sensors(enterprise, &ent_names).await;
+        let poe = self.poe().await;
+        let arp = self.arp(&interfaces).await;
 
         let mut neighbors = self.lldp(&interfaces).await;
         if enterprise == Some(9) {
@@ -381,24 +503,269 @@ impl SnmpClient {
             facts,
             interfaces,
             neighbors,
+            processors,
+            mempools,
+            storage,
+            sensors,
+            poe,
+            arp,
             sources: vec!["snmp".into()],
             ..Default::default()
         })
     }
 
-    async fn hr_memory(&self) -> Option<f64> {
-        let types = self.walk(HR_STORAGE_TYPE).await.ok()?;
-        let ram_type = parse_oid(HR_STORAGE_RAM);
-        let idx = types.iter().find_map(|(i, v)| match v {
-            SVal::Oid(o) if *o == ram_type => i.last().copied(),
-            _ => None,
-        })?;
-        let size_oid = format!("{HR_STORAGE_SIZE}.{idx}");
-        let used_oid = format!("{HR_STORAGE_USED}.{idx}");
-        let m = self.get(&[&size_oid, &used_oid]).await.ok()?;
-        let size = m.get(&size_oid)?.as_u64()?;
-        let used = m.get(&used_oid)?.as_u64()?;
-        (size > 0).then(|| used as f64 * 100.0 / size as f64)
+    /// Slow-changing data, refreshed every few hours: physical inventory and VLANs.
+    pub async fn discover(&self) -> (Vec<InventoryItem>, Vec<Vlan>) {
+        let col = |m: &BTreeMap<u32, SVal>, i: &u32| m.get(i).and_then(|v| v.as_string()).filter(|s| !s.is_empty());
+        let descr = self.column(ENT_DESCR).await;
+        let mut inventory = Vec::new();
+        if !descr.is_empty() {
+            let parent = self.column(ENT_CONTAINED_IN).await;
+            let class = self.column(ENT_CLASS).await;
+            let name = self.column(ENT_NAME).await;
+            let hw = self.column(ENT_HW_REV).await;
+            let fw = self.column(ENT_FW_REV).await;
+            let sw = self.column(ENT_SW_REV).await;
+            let serial = self.column(ENT_SERIAL).await;
+            let model = self.column(ENT_MODEL).await;
+            for idx in descr.keys() {
+                inventory.push(InventoryItem {
+                    index: *idx,
+                    parent: parent.get(idx).and_then(|v| v.as_u64()).filter(|p| *p > 0).map(|p| p as u32),
+                    class: class.get(idx).and_then(|v| v.as_u64()).map(entity_class),
+                    name: col(&name, idx),
+                    description: col(&descr, idx),
+                    model: col(&model, idx),
+                    serial: col(&serial, idx),
+                    hardware_rev: col(&hw, idx),
+                    firmware_rev: col(&fw, idx),
+                    software_rev: col(&sw, idx),
+                });
+            }
+        }
+        let mut vlans: Vec<Vlan> = self
+            .walk(DOT1Q_VLAN_NAME)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(idx, v)| Some(Vlan { id: *idx.last()? as u16, name: v.as_string().filter(|s| !s.is_empty()) }))
+            .collect();
+        if vlans.is_empty() {
+            // Cisco VTP: index managementDomain.vlanId
+            vlans = self
+                .walk(VTP_VLAN_NAME)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|(idx, v)| Some(Vlan { id: *idx.last()? as u16, name: v.as_string().filter(|s| !s.is_empty()) }))
+                .filter(|v| !(1002..=1005).contains(&v.id))
+                .collect();
+        }
+        vlans.sort_by_key(|v| v.id);
+        vlans.dedup_by_key(|v| v.id);
+        (inventory, vlans)
+    }
+
+    /// HOST-RESOURCES storage: RAM -> memory pools, fixed disks / flash -> storage.
+    async fn hr_storage(&self) -> (Vec<Usage>, Vec<Usage>) {
+        let types = self.column(HR_STORAGE_TYPE).await;
+        if types.is_empty() {
+            return (vec![], vec![]);
+        }
+        let descr = self.column(HR_STORAGE_DESCR).await;
+        let units = self.column(HR_STORAGE_UNITS).await;
+        let size = self.column(HR_STORAGE_SIZE).await;
+        let used = self.column(HR_STORAGE_USED).await;
+        let (mut mem, mut disks) = (vec![], vec![]);
+        let base = parse_oid(HR_STORAGE_TYPES);
+        for (idx, t) in &types {
+            let SVal::Oid(o) = t else { continue };
+            let kind = if o.starts_with(&base) && o.len() == base.len() + 1 { o[base.len()] } else { 0 };
+            let unit = units.get(idx).and_then(|v| v.as_u64()).unwrap_or(1).max(1);
+            let (Some(sz), Some(us)) = (size.get(idx).and_then(|v| v.as_u64()), used.get(idx).and_then(|v| v.as_u64())) else { continue };
+            if sz == 0 {
+                continue;
+            }
+            let u = Usage { name: descr.get(idx).and_then(|v| v.as_string()).unwrap_or_else(|| format!("storage {idx}")), used: us * unit, total: sz * unit };
+            match kind {
+                2 => mem.push(u),           // hrStorageRam
+                4 | 9 => disks.push(u),     // hrStorageFixedDisk, hrStorageFlashMemory
+                _ => {}
+            }
+        }
+        (mem, disks)
+    }
+
+    async fn sensors(&self, enterprise: Option<u64>, ent_names: &BTreeMap<u32, SVal>) -> Vec<Sensor> {
+        let mut out = Vec::new();
+        let name_of = |idx: &u32| ent_names.get(idx).and_then(|v| v.as_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| format!("sensor {idx}"));
+        // ENTITY-SENSOR-MIB and CISCO-ENTITY-SENSOR-MIB share one layout.
+        for base in [ENT_SENSOR, CISCO_ENT_SENSOR] {
+            let types = self.column(&format!("{base}.1")).await;
+            if types.is_empty() {
+                continue;
+            }
+            let scale = self.column(&format!("{base}.2")).await;
+            let prec = self.column(&format!("{base}.3")).await;
+            let value = self.column(&format!("{base}.4")).await;
+            let status = self.column(&format!("{base}.5")).await;
+            for (idx, t) in &types {
+                let Some(t) = t.as_u64() else { continue };
+                let (class, unit) = match t {
+                    3 | 4 => ("voltage", "V"),
+                    5 => ("current", "A"),
+                    6 => ("power", "W"),
+                    8 => ("temperature", "°C"),
+                    9 => ("humidity", "%"),
+                    10 => ("fan", "rpm"),
+                    14 => ("dbm", "dBm"),
+                    _ => continue,
+                };
+                let raw = match value.get(idx) {
+                    Some(SVal::Int(i)) => *i as f64,
+                    Some(v) => v.as_u64().map(|x| x as f64).unwrap_or(f64::NAN),
+                    None => continue,
+                };
+                let exp = scale.get(idx).and_then(|v| v.as_u64()).map(|s| (s as i32 - 9) * 3).unwrap_or(0);
+                let p = prec.get(idx).and_then(|v| match v {
+                    SVal::Int(i) => Some(*i as i32),
+                    _ => None,
+                }).unwrap_or(0);
+                let v = raw * 10f64.powi(exp) / 10f64.powi(p);
+                let st = status.get(idx).and_then(|v| v.as_u64()).unwrap_or(1);
+                if out.iter().any(|s: &Sensor| s.name == name_of(idx) && s.class == class) {
+                    continue;
+                }
+                out.push(Sensor {
+                    class: class.into(),
+                    name: name_of(idx),
+                    value: v.is_finite().then_some((v * 100.0).round() / 100.0),
+                    unit: Some(unit.into()),
+                    state: None,
+                    status: if st == 1 { "ok" } else if st == 2 { "unknown" } else { "critical" }.into(),
+                });
+            }
+        }
+        if enterprise == Some(9) {
+            let env_state = |s: u64| match s {
+                1 => ("normal", "ok"),
+                2 => ("warning", "warning"),
+                3 => ("critical", "critical"),
+                4 => ("shutdown", "critical"),
+                5 => ("notPresent", "unknown"),
+                _ => ("notFunctioning", "critical"),
+            };
+            let tdesc = self.column(ENVMON_TEMP_DESCR).await;
+            let tval = self.column(ENVMON_TEMP_VALUE).await;
+            let tstate = self.column(ENVMON_TEMP_STATE).await;
+            for (idx, d) in &tdesc {
+                let name = d.as_string().unwrap_or_default();
+                if out.iter().any(|s| s.class == "temperature" && s.name == name) {
+                    continue;
+                }
+                let (txt, st) = env_state(tstate.get(idx).and_then(|v| v.as_u64()).unwrap_or(1));
+                out.push(Sensor {
+                    class: "temperature".into(),
+                    name,
+                    value: tval.get(idx).and_then(|v| v.as_u64()).map(|v| v as f64),
+                    unit: Some("°C".into()),
+                    state: Some(txt.into()),
+                    status: st.into(),
+                });
+            }
+            for (base_d, base_s, label) in [(ENVMON_FAN_DESCR, ENVMON_FAN_STATE, "fan"), (ENVMON_PSU_DESCR, ENVMON_PSU_STATE, "power")] {
+                let desc = self.column(base_d).await;
+                let state = self.column(base_s).await;
+                for (idx, d) in &desc {
+                    let (txt, st) = env_state(state.get(idx).and_then(|v| v.as_u64()).unwrap_or(1));
+                    out.push(Sensor {
+                        class: "state".into(),
+                        name: format!("{} ({label})", d.as_string().unwrap_or_default()),
+                        value: None,
+                        unit: None,
+                        state: Some(txt.into()),
+                        status: st.into(),
+                    });
+                }
+            }
+        }
+        if enterprise == Some(12356) {
+            let names = self.column(FG_HW_SENSOR_NAME).await;
+            let vals = self.column(FG_HW_SENSOR_VALUE).await;
+            let alarm = self.column(FG_HW_SENSOR_ALARM).await;
+            for (idx, n) in &names {
+                let name = n.as_string().unwrap_or_default();
+                let lname = name.to_lowercase();
+                let (class, unit) = if lname.contains("fan") {
+                    ("fan", "rpm")
+                } else if lname.contains("temp") || lname.contains("cpu") || lname.contains("dts") {
+                    ("temperature", "°C")
+                } else if lname.contains('v') {
+                    ("voltage", "V")
+                } else {
+                    ("other", "")
+                };
+                out.push(Sensor {
+                    class: class.into(),
+                    name,
+                    value: vals.get(idx).and_then(|v| v.as_string()).and_then(|v| v.trim().parse().ok()),
+                    unit: (!unit.is_empty()).then(|| unit.into()),
+                    state: None,
+                    status: if alarm.get(idx).and_then(|v| v.as_u64()) == Some(1) { "critical" } else { "ok" }.into(),
+                });
+            }
+        }
+        if out.iter().all(|s| s.class != "temperature") {
+            // LM-SENSORS-MIB (net-snmp on Linux / FreeBSD, e.g. OPNsense)
+            let dev = self.column(LM_TEMP_DEVICE).await;
+            let val = self.column(LM_TEMP_VALUE).await;
+            for (idx, d) in &dev {
+                if let Some(v) = val.get(idx).and_then(|v| v.as_u64()) {
+                    out.push(Sensor {
+                        class: "temperature".into(),
+                        name: d.as_string().unwrap_or_default(),
+                        value: Some(v as f64 / 1000.0),
+                        unit: Some("°C".into()),
+                        state: None,
+                        status: "ok".into(),
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    async fn poe(&self) -> Option<Poe> {
+        let det = self.walk(PETH_PORT_DETECT).await.ok()?;
+        if det.is_empty() {
+            return None;
+        }
+        let delivering = det.iter().filter(|(_, v)| v.as_u64() == Some(3)).count() as u32;
+        let budget = self.walk(PETH_MAIN_POWER).await.unwrap_or_default();
+        let used = self.walk(PETH_MAIN_CONSUMPTION).await.unwrap_or_default();
+        let sum = |v: &[(Vec<u64>, SVal)]| (!v.is_empty()).then(|| v.iter().filter_map(|(_, x)| x.as_u64()).sum::<u64>() as f64);
+        Some(Poe { ports_delivering: delivering, budget_w: sum(&budget), consumption_w: sum(&used) })
+    }
+
+    async fn arp(&self, ifs: &[Interface]) -> Vec<ArpEntry> {
+        let rows = self.walk(IP_NET_TO_MEDIA_PHYS).await.unwrap_or_default();
+        rows.into_iter()
+            .take(5000)
+            .filter_map(|(idx, v)| {
+                if idx.len() != 5 {
+                    return None;
+                }
+                let mac = match v {
+                    SVal::Str(b) if b.len() == 6 => hex_mac(&b),
+                    _ => return None,
+                };
+                Some(ArpEntry {
+                    ip: format!("{}.{}.{}.{}", idx[1], idx[2], idx[3], idx[4]),
+                    mac,
+                    interface: ifs.iter().find(|i| i.if_index == Some(idx[0] as u32)).map(|i| i.name.clone()),
+                })
+            })
+            .collect()
     }
 
     async fn lldp(&self, ifs: &[Interface]) -> Vec<Neighbor> {
@@ -481,11 +848,6 @@ fn resolve_opt(s: &Option<Secret>) -> Result<Option<String>> {
     s.as_ref().map(|s| s.resolve()).transpose()
 }
 
-fn avg(it: impl Iterator<Item = u64>) -> Option<f64> {
-    let v: Vec<u64> = it.collect();
-    (!v.is_empty()).then(|| v.iter().sum::<u64>() as f64 / v.len() as f64)
-}
-
 fn vendor_name(ent: u64) -> String {
     match ent {
         9 => "Cisco",
@@ -501,6 +863,40 @@ fn vendor_name(ent: u64) -> String {
     .to_string()
 }
 
+fn if_type_name(t: u64) -> String {
+    match t {
+        6 | 62 | 69 | 117 => "ethernet",
+        24 => "loopback",
+        53 => "virtual",
+        131 => "tunnel",
+        135 | 136 => "vlan",
+        161 => "lag",
+        71 => "wifi",
+        23 | 108 => "ppp",
+        209 => "bridge",
+        1 => "other",
+        _ => return format!("type {t}"),
+    }
+    .to_string()
+}
+
+fn entity_class(c: u64) -> String {
+    match c {
+        3 => "chassis",
+        4 => "backplane",
+        5 => "container",
+        6 => "power supply",
+        7 => "fan",
+        8 => "sensor",
+        9 => "module",
+        10 => "port",
+        11 => "stack",
+        12 => "cpu",
+        _ => "other",
+    }
+    .to_string()
+}
+
 fn guess_version(descr: &str) -> Option<String> {
     let re = regex::Regex::new(r"(?i)version\s+([\w.()\-]+)").ok()?;
     re.captures(descr).map(|c| c[1].trim_end_matches(',').to_string())
@@ -511,6 +907,58 @@ pub const SYS_DESCR: &str = "1.3.6.1.2.1.1.1.0";
 pub const SYS_OBJECT_ID: &str = "1.3.6.1.2.1.1.2.0";
 pub const SYS_UPTIME: &str = "1.3.6.1.2.1.1.3.0";
 pub const SYS_NAME: &str = "1.3.6.1.2.1.1.5.0";
+pub const SYS_CONTACT: &str = "1.3.6.1.2.1.1.4.0";
+pub const SYS_LOCATION: &str = "1.3.6.1.2.1.1.6.0";
+const IF_TYPE: &str = "1.3.6.1.2.1.2.2.1.3";
+const IF_LAST_CHANGE: &str = "1.3.6.1.2.1.2.2.1.9";
+const IF_IN_UCAST: &str = "1.3.6.1.2.1.2.2.1.11";
+const IF_OUT_UCAST: &str = "1.3.6.1.2.1.2.2.1.17";
+const IF_HC_IN_UCAST: &str = "1.3.6.1.2.1.31.1.1.1.7";
+const IF_HC_OUT_UCAST: &str = "1.3.6.1.2.1.31.1.1.1.11";
+const DOT3_DUPLEX: &str = "1.3.6.1.2.1.10.7.2.1.19";
+const IP_AD_IFINDEX: &str = "1.3.6.1.2.1.4.20.1.2";
+const IP_AD_MASK: &str = "1.3.6.1.2.1.4.20.1.3";
+const IP_NET_TO_MEDIA_PHYS: &str = "1.3.6.1.2.1.4.22.1.2";
+const HR_DEVICE_DESCR: &str = "1.3.6.1.2.1.25.3.2.1.3";
+const HR_STORAGE_TYPES: &str = "1.3.6.1.2.1.25.2.1";
+const HR_STORAGE_DESCR: &str = "1.3.6.1.2.1.25.2.3.1.3";
+const HR_STORAGE_UNITS: &str = "1.3.6.1.2.1.25.2.3.1.4";
+const ENT_DESCR: &str = "1.3.6.1.2.1.47.1.1.1.1.2";
+const ENT_CONTAINED_IN: &str = "1.3.6.1.2.1.47.1.1.1.1.4";
+const ENT_CLASS: &str = "1.3.6.1.2.1.47.1.1.1.1.5";
+const ENT_NAME: &str = "1.3.6.1.2.1.47.1.1.1.1.7";
+const ENT_HW_REV: &str = "1.3.6.1.2.1.47.1.1.1.1.8";
+const ENT_FW_REV: &str = "1.3.6.1.2.1.47.1.1.1.1.9";
+const ENT_SW_REV: &str = "1.3.6.1.2.1.47.1.1.1.1.10";
+const ENT_SENSOR: &str = "1.3.6.1.2.1.99.1.1.1";
+const CISCO_ENT_SENSOR: &str = "1.3.6.1.4.1.9.9.91.1.1.1.1";
+const CISCO_CPU_PHYS: &str = "1.3.6.1.4.1.9.9.109.1.1.1.1.2";
+const CISCO_MEMPOOL_NAME: &str = "1.3.6.1.4.1.9.9.48.1.1.1.2";
+const CISCO_MEMPOOL_USED: &str = "1.3.6.1.4.1.9.9.48.1.1.1.5";
+const CISCO_MEMPOOL_FREE: &str = "1.3.6.1.4.1.9.9.48.1.1.1.6";
+const CEMP_NAME: &str = "1.3.6.1.4.1.9.9.221.1.1.1.1.3";
+const CEMP_USED: &str = "1.3.6.1.4.1.9.9.221.1.1.1.1.7";
+const CEMP_FREE: &str = "1.3.6.1.4.1.9.9.221.1.1.1.1.8";
+const ENVMON_TEMP_DESCR: &str = "1.3.6.1.4.1.9.9.13.1.3.1.2";
+const ENVMON_TEMP_VALUE: &str = "1.3.6.1.4.1.9.9.13.1.3.1.3";
+const ENVMON_TEMP_STATE: &str = "1.3.6.1.4.1.9.9.13.1.3.1.6";
+const ENVMON_FAN_DESCR: &str = "1.3.6.1.4.1.9.9.13.1.4.1.2";
+const ENVMON_FAN_STATE: &str = "1.3.6.1.4.1.9.9.13.1.4.1.3";
+const ENVMON_PSU_DESCR: &str = "1.3.6.1.4.1.9.9.13.1.5.1.2";
+const ENVMON_PSU_STATE: &str = "1.3.6.1.4.1.9.9.13.1.5.1.3";
+const VTP_VLAN_NAME: &str = "1.3.6.1.4.1.9.9.46.1.3.1.1.4";
+const DOT1Q_VLAN_NAME: &str = "1.3.6.1.2.1.17.7.1.4.3.1.1";
+const PETH_PORT_DETECT: &str = "1.3.6.1.2.1.105.1.1.1.6";
+const PETH_MAIN_POWER: &str = "1.3.6.1.2.1.105.1.3.1.1.2";
+const PETH_MAIN_CONSUMPTION: &str = "1.3.6.1.2.1.105.1.3.1.1.4";
+const FG_MEM_CAP: &str = "1.3.6.1.4.1.12356.101.4.1.5.0";
+const FG_DISK_USED: &str = "1.3.6.1.4.1.12356.101.4.1.6.0";
+const FG_DISK_CAP: &str = "1.3.6.1.4.1.12356.101.4.1.7.0";
+const FG_HW_SENSOR_NAME: &str = "1.3.6.1.4.1.12356.101.4.3.2.1.2";
+const FG_HW_SENSOR_VALUE: &str = "1.3.6.1.4.1.12356.101.4.3.2.1.3";
+const FG_HW_SENSOR_ALARM: &str = "1.3.6.1.4.1.12356.101.4.3.2.1.4";
+const LM_TEMP_DEVICE: &str = "1.3.6.1.4.1.2021.13.16.2.1.2";
+const LM_TEMP_VALUE: &str = "1.3.6.1.4.1.2021.13.16.2.1.3";
 const IF_DESCR: &str = "1.3.6.1.2.1.2.2.1.2";
 const IF_SPEED: &str = "1.3.6.1.2.1.2.2.1.5";
 const IF_PHYS: &str = "1.3.6.1.2.1.2.2.1.6";
@@ -526,16 +974,14 @@ const IF_HC_OUT: &str = "1.3.6.1.2.1.31.1.1.1.10";
 const IF_HIGH_SPEED: &str = "1.3.6.1.2.1.31.1.1.1.15";
 const IF_ALIAS: &str = "1.3.6.1.2.1.31.1.1.1.18";
 const DOT1Q_PVID: &str = "1.3.6.1.2.1.17.7.1.4.5.1.1";
+const HR_SYSTEM_UPTIME: &str = "1.3.6.1.2.1.25.1.1.0";
 const HR_PROC_LOAD: &str = "1.3.6.1.2.1.25.3.3.1.2";
 const HR_STORAGE_TYPE: &str = "1.3.6.1.2.1.25.2.3.1.2";
 const HR_STORAGE_SIZE: &str = "1.3.6.1.2.1.25.2.3.1.5";
 const HR_STORAGE_USED: &str = "1.3.6.1.2.1.25.2.3.1.6";
-const HR_STORAGE_RAM: &str = "1.3.6.1.2.1.25.2.1.2";
 const ENT_MODEL: &str = "1.3.6.1.2.1.47.1.1.1.1.13";
 const ENT_SERIAL: &str = "1.3.6.1.2.1.47.1.1.1.1.11";
 const CISCO_CPU_5MIN: &str = "1.3.6.1.4.1.9.9.109.1.1.1.1.8";
-const CISCO_MEM_USED: &str = "1.3.6.1.4.1.9.9.48.1.1.1.5.1";
-const CISCO_MEM_FREE: &str = "1.3.6.1.4.1.9.9.48.1.1.1.6.1";
 const FG_VERSION: &str = "1.3.6.1.4.1.12356.101.4.1.1.0";
 const FG_CPU: &str = "1.3.6.1.4.1.12356.101.4.1.3.0";
 const FG_MEM: &str = "1.3.6.1.4.1.12356.101.4.1.4.0";

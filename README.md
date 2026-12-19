@@ -25,16 +25,26 @@ knows. Actions try the vendor API first, then the SSH CLI, then SNMP SET.
 
 ## Features
 
-- Overview of every device: status, model, version, uptime, CPU, memory, ports up, managed APs and switches, clients, last backup.
-- Per-port traffic and error graphs (6 h to 30 days) and live in/out rates.
+- **Dashboard:** devices up, ports up, managed APs and switches, clients and active alerts; an availability map; busiest devices, memory use and top ports by traffic; recent alerts and events; the device list with sortable columns.
+- **Device pages modelled on LibreNMS:** system details, overall traffic, port summary, 90-day availability, processors, memory pools, storage, temperature/fan/power sensors, PoE, alerts and events on one overview, with CPU, memory and traffic sparklines in the header.
+- **Tabs per device:** Graphs, Health, Ports, VLANs, Neighbours, Inventory, ARP, Wireless, Firewall, Alerts, Logs, Backups, Console (empty ones are hidden).
+- **Graphs** for traffic, packets, errors, CPU, memory, clients, availability and every sensor, from 6 hours to 2 years or any custom range. Raw samples are rolled up hourly and kept for 2 years.
+- **Ports:** detailed table (speed, duplex, VLAN, rates, packets, errors, media, MAC, IP, PoE, last change), per-port graphs, and a page with every port of every device.
+- **Alerts:** built-in rules for unreachable devices, high CPU/memory/storage, failing sensors, offline APs and PoE budget, with events when they start and clear.
 - Topology map built from LLDP, CDP and controller uplinks.
 - Wireless view: managed APs/switches with status and clients, client list with SSID, AP and signal.
 - Firewall policies (FortiGate, OPNsense) with hit counts and enable/disable.
 - **Configuration backups**: on demand or scheduled (every N hours or at set times of day), retention by count and age, skip-if-unchanged, view, diff, download, delete.
 - Console: run commands, push configuration, or call any vendor API endpoint with the stored credentials.
-- Events (device/port/AP up and down, changes, backups) and an audit log of every action.
+- Events (device/port/AP up and down, alerts, changes, backups) and an audit log of every action.
 
-Port traffic graph and topology map:
+Device overview, graphs and health:
+
+![Device overview](docs/device.png)
+![Graphs](docs/graphs.png)
+![Health](docs/health.png)
+
+Port detail and topology map:
 
 ![Port graph](docs/ports.png)
 ![Topology](docs/topology.png)
@@ -126,7 +136,8 @@ src/config.rs          inventory and policy
 src/crypto.rs          AES-256-GCM secret encryption, master key
 src/secrets.rs         sealing and masking secrets for the dashboard
 src/engine.rs          poller, backup scheduler, audit
-src/store.rs           SQLite storage, rates, retention
+src/alerts.rs          built-in alert rules
+src/store.rs           SQLite storage, rates, hourly rollups, availability, retention
 src/snmp.rs            SNMP collector
 src/ssh.rs             SSH CLI engine and vendor dialects
 src/drivers/*.rs       Cisco, FortiGate, OPNsense, Omada, TP-Link, Aruba Instant

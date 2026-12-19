@@ -14,6 +14,12 @@ pub struct DeviceFacts {
     pub cpu_pct: Option<f64>,
     pub mem_pct: Option<f64>,
     pub description: Option<String>,
+    #[serde(default)]
+    pub object_id: Option<String>,
+    #[serde(default)]
+    pub contact: Option<String>,
+    #[serde(default)]
+    pub location: Option<String>,
 }
 
 impl DeviceFacts {
@@ -22,7 +28,7 @@ impl DeviceFacts {
         macro_rules! fill {
             ($($f:ident),*) => { $( if self.$f.is_none() { self.$f = other.$f.clone(); } )* };
         }
-        fill!(hostname, vendor, model, os_version, serial, uptime_secs, cpu_pct, mem_pct, description);
+        fill!(hostname, vendor, model, os_version, serial, uptime_secs, cpu_pct, mem_pct, description, object_id, contact, location);
     }
 }
 
@@ -43,6 +49,22 @@ pub struct Interface {
     pub out_octets: Option<u64>,
     pub in_errors: Option<u64>,
     pub out_errors: Option<u64>,
+    #[serde(default)]
+    pub in_pkts: Option<u64>,
+    #[serde(default)]
+    pub out_pkts: Option<u64>,
+    /// "full" / "half"
+    #[serde(default)]
+    pub duplex: Option<String>,
+    /// IANA ifType name, e.g. "ethernetCsmacd", "softwareLoopback", "l2vlan".
+    #[serde(default)]
+    pub if_type: Option<String>,
+    /// Seconds since the port last changed state (from ifLastChange).
+    #[serde(default)]
+    pub last_change_secs: Option<u64>,
+    /// PoE power being delivered on this port.
+    #[serde(default)]
+    pub poe_delivering: Option<bool>,
 }
 
 impl Interface {
@@ -50,7 +72,7 @@ impl Interface {
         macro_rules! fill {
             ($($f:ident),*) => { $( if self.$f.is_none() { self.$f = o.$f.clone(); } )* };
         }
-        fill!(if_index, description, admin_up, oper_up, speed_mbps, mac, ip, vlan, in_octets, out_octets, in_errors, out_errors);
+        fill!(if_index, description, admin_up, oper_up, speed_mbps, mac, ip, vlan, in_octets, out_octets, in_errors, out_errors, in_pkts, out_pkts, duplex, if_type, last_change_secs, poe_delivering);
     }
 }
 
@@ -110,6 +132,70 @@ pub struct FirewallRule {
     pub hits: Option<u64>,
 }
 
+/// One CPU / core with its load.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Processor {
+    pub name: String,
+    pub load_pct: f64,
+}
+
+/// A memory pool or a storage volume (bytes).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Usage {
+    pub name: String,
+    pub used: u64,
+    pub total: u64,
+}
+
+/// A health sensor: temperature, fan, power supply, voltage, state...
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Sensor {
+    /// temperature | fan | power | voltage | current | humidity | dbm | state
+    pub class: String,
+    pub name: String,
+    pub value: Option<f64>,
+    pub unit: Option<String>,
+    /// Text state for state sensors, e.g. "normal", "on", "notPresent".
+    pub state: Option<String>,
+    /// ok | warning | critical | unknown
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Vlan {
+    pub id: u16,
+    pub name: Option<String>,
+}
+
+/// ENTITY-MIB physical inventory entry.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct InventoryItem {
+    pub index: u32,
+    pub parent: Option<u32>,
+    pub class: Option<String>,
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub model: Option<String>,
+    pub serial: Option<String>,
+    pub hardware_rev: Option<String>,
+    pub firmware_rev: Option<String>,
+    pub software_rev: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ArpEntry {
+    pub ip: String,
+    pub mac: String,
+    pub interface: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Poe {
+    pub ports_delivering: u32,
+    pub budget_w: Option<f64>,
+    pub consumption_w: Option<f64>,
+}
+
 /// Everything one poll of a device returns.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Snapshot {
@@ -119,6 +205,22 @@ pub struct Snapshot {
     pub managed: Vec<ManagedDevice>,
     pub clients: Vec<Client>,
     pub firewall_rules: Vec<FirewallRule>,
+    #[serde(default)]
+    pub processors: Vec<Processor>,
+    #[serde(default)]
+    pub mempools: Vec<Usage>,
+    #[serde(default)]
+    pub storage: Vec<Usage>,
+    #[serde(default)]
+    pub sensors: Vec<Sensor>,
+    #[serde(default)]
+    pub vlans: Vec<Vlan>,
+    #[serde(default)]
+    pub inventory: Vec<InventoryItem>,
+    #[serde(default)]
+    pub arp: Vec<ArpEntry>,
+    #[serde(default)]
+    pub poe: Option<Poe>,
     /// Which collectors contributed (e.g. ["api", "snmp"]).
     pub sources: Vec<String>,
     /// Non-fatal collector errors (e.g. SNMP timed out but the API worked).
@@ -157,6 +259,18 @@ impl Snapshot {
         }
         if self.firewall_rules.is_empty() {
             self.firewall_rules = other.firewall_rules;
+        }
+        macro_rules! take_if_empty {
+            ($($f:ident),*) => { $( if self.$f.is_empty() { self.$f = other.$f; } )* };
+        }
+        take_if_empty!(processors, mempools, storage, vlans, inventory, arp);
+        for s in other.sensors {
+            if !self.sensors.iter().any(|x| x.name == s.name && x.class == s.class) {
+                self.sensors.push(s);
+            }
+        }
+        if self.poe.is_none() {
+            self.poe = other.poe;
         }
         self.sources.extend(other.sources);
         self.warnings.extend(other.warnings);
