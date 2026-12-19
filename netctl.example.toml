@@ -1,0 +1,131 @@
+# netctl inventory. Copy to netctl.toml and edit.
+#
+# Secrets are never written here directly: each one is read from an environment
+# variable ({ env = "NAME" }) or a file ({ file = "/path" }). { value = "..." } also works
+# but is meant for labs only.
+
+[server]
+listen = "0.0.0.0:8080"          # put it behind a TLS reverse proxy if you expose it
+data_dir = "./data"               # SQLite database, SSH host-key pins
+poll_interval_secs = 300
+poll_concurrency = 16
+retention_days = 30               # graphs and events
+api_token_env = "NETCTL_TOKEN"    # the dashboard/API token is read from this variable
+
+# Scheduled configuration backups. Each device can override with [device.backup].
+[server.backup]
+enabled = true
+interval_hours = 24               # every N hours...
+at = ["02:00"]                    # ...or at fixed local times (wins over interval_hours)
+keep_last = 30                    # keep at most N backups per device (0 = unlimited)
+max_age_days = 90                 # delete backups older than N days (0 = never)
+skip_unchanged = true             # don't store a scheduled backup identical to the last one
+
+# ---------------------------------------------------------------- Cisco IOS / IOS-XE
+[[device]]
+name = "core-sw1"
+kind = "cisco_ios"
+host = "10.0.0.2"
+site = "HQ"
+tags = ["core"]
+# restconf = true                 # IOS-XE 16+: interface data over RESTCONF (uses the ssh login)
+# verify_tls = false              # needed for RESTCONF with the default self-signed cert
+[device.ssh]
+username = "netctl"
+password = { env = "CORE_SW1_PASS" }
+enable_password = { env = "CORE_SW1_ENABLE" }
+# legacy_algorithms = true        # older IOS (diffie-hellman-group14-sha1, ssh-rsa, CBC)
+[device.snmp]
+version = "3"
+v3_user = "netctl"
+v3_auth_protocol = "sha256"
+v3_auth_password = { env = "SNMP_AUTH" }
+v3_priv_protocol = "aes128"
+v3_priv_password = { env = "SNMP_PRIV" }
+
+# ---------------------------------------------------------------- FortiGate
+[[device]]
+name = "fw-hq"
+kind = "fortigate"
+host = "10.0.0.1"
+api_port = 443
+verify_tls = false
+api_token = { env = "FGT_TOKEN" }   # System > Administrators > REST API Admin
+[device.ssh]                        # optional: run commands / push CLI config
+username = "admin"
+password = { env = "FGT_PASS" }
+[device.snmp]
+community = { env = "SNMP_COMMUNITY" }
+
+# ---------------------------------------------------------------- OPNsense
+[[device]]
+name = "opnsense"
+kind = "opnsense"
+host = "10.0.1.1"
+verify_tls = false
+api_key = { env = "OPN_KEY" }       # System > Access > Users > API keys
+api_secret = { env = "OPN_SECRET" }
+[device.snmp]                       # os-net-snmp plugin
+community = { env = "SNMP_COMMUNITY" }
+
+# ---------------------------------------------------------------- TP-Link Omada controller
+# One entry per controller; its EAPs and switches appear as managed devices.
+[[device]]
+name = "omada"
+kind = "omada"
+host = "10.0.0.5"
+verify_tls = false
+[device.omada]
+base_url = "https://10.0.0.5:8043"  # "Interface Access Address" on the Open API page
+omadac_id = "0123456789abcdef0123456789abcdef"
+client_id = "your-client-id"
+client_secret = { env = "OMADA_SECRET" }
+# sites = ["Default"]
+
+# ---------------------------------------------------------------- TP-Link standalone switch
+[[device]]
+name = "sw-office"
+kind = "tplink_switch"
+host = "10.0.0.10"
+[device.ssh]
+username = "admin"
+password = { env = "TPLINK_PASS" }
+legacy_algorithms = true
+[device.snmp]
+community = { env = "SNMP_COMMUNITY" }
+write_community = { env = "SNMP_WRITE" }   # optional: port enable/disable over SNMP
+
+# ---------------------------------------------------------------- TP-Link standalone EAP
+[[device]]
+name = "eap-lobby"
+kind = "tplink_ap"
+host = "10.0.0.31"
+[device.snmp]
+community = { env = "SNMP_COMMUNITY" }
+
+# ---------------------------------------------------------------- Aruba Instant
+[[device]]
+name = "instant-hq"
+kind = "aruba_instant"
+host = "10.0.0.20"                  # virtual controller IP
+verify_tls = false
+api_username = "admin"              # enable with `allow-rest-api` on the VC
+api_password = { env = "ARUBA_PASS" }
+[device.ssh]                        # for configuration changes (commit apply)
+username = "admin"
+password = { env = "ARUBA_PASS" }
+[device.snmp]
+community = { env = "SNMP_COMMUNITY" }
+[device.backup]                     # per-device override example
+interval_hours = 12
+keep_last = 60
+max_age_days = 180
+
+# ---------------------------------------------------------------- anything with SNMP
+[[device]]
+name = "ups-1"
+kind = "snmp"
+host = "10.0.0.50"
+[device.snmp]
+version = "2c"
+community = { env = "SNMP_COMMUNITY" }

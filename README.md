@@ -1,0 +1,123 @@
+# netctl
+
+A self-hosted network controller and monitor in Rust: control switches, firewalls and access
+points from one place (in the spirit of Cisco DNA Center) and see their health and traffic
+graphs (in the spirit of LibreNMS). Single binary with an embedded web dashboard and a SQLite
+database.
+
+![Overview](docs/overview.png)
+
+**Supported gear**
+
+| Device | Monitoring | Control |
+|---|---|---|
+| Cisco IOS / IOS-XE switches & routers | SNMP, RESTCONF (IOS-XE), CLI parsing | SSH CLI: port up/down, description, access VLAN, push config, backup, reboot |
+| FortiGate | FortiOS REST API, SNMP | REST API: port up/down, description, policy on/off, backup, reboot, FortiAP reboot; SSH CLI |
+| OPNsense | REST API, SNMP | REST API: firewall rule on/off, backup, reboot |
+| TP-Link Omada controller (EAPs, switches) | Omada Open API | Device reboot, switch port up/down and name |
+| TP-Link standalone switches | SNMP, `show system-info` | SSH CLI (JetStream): port up/down, description, VLAN, push config, backup; SNMP SET |
+| TP-Link standalone EAPs | SNMP | SSH shell commands |
+| Aruba Instant APs | REST API (`show aps`, `show clients`), SNMP | Backup via API; SSH CLI config (`commit apply`) |
+| Anything with SNMP | SNMP v1/v2c/v3 | Port up/down with a write community |
+
+Monitoring merges the vendor API with SNMP, so a device with both shows everything either one
+knows. Actions try the vendor API first, then the SSH CLI, then SNMP SET.
+
+## Features
+
+- Overview of every device: status, model, version, uptime, CPU, memory, ports up, managed APs and switches, clients, last backup.
+- Per-port traffic and error graphs (6 h to 30 days) and live in/out rates.
+- Topology map built from LLDP, CDP and controller uplinks.
+- Wireless view: managed APs/switches with status and clients, client list with SSID, AP and signal.
+- Firewall policies (FortiGate, OPNsense) with hit counts and enable/disable.
+- **Configuration backups**: on demand or scheduled (every N hours or at set times of day), retention by count and age, skip-if-unchanged, view, diff, download, delete.
+- Console: run commands, push configuration, or call any vendor API endpoint with the stored credentials.
+- Events (device/port/AP up and down, changes, backups) and an audit log of every action.
+
+Port traffic graph and topology map:
+
+![Port graph](docs/ports.png)
+![Topology](docs/topology.png)
+
+## Quick start
+
+```sh
+cargo build --release
+cp netctl.example.toml netctl.toml      # edit devices and credentials
+export NETCTL_TOKEN="$(openssl rand -hex 24)"
+export SNMP_COMMUNITY=... FGT_TOKEN=...  # whatever your netctl.toml refers to
+./target/release/netctl check           # poll every device once and print what worked
+./target/release/netctl serve           # dashboard on the `listen` address
+```
+
+Open the dashboard and sign in with the value of `NETCTL_TOKEN`.
+
+Build on Windows the same way (`cargo build --release`), giving `netctl.exe`.
+
+## Command line
+
+```
+netctl serve                         run dashboard, poller and backup scheduler
+netctl check [device]                poll once and print a summary
+netctl backup [device]               take a backup now (all devices if none given)
+netctl backups [device]              list stored backups
+netctl show-backup <id>              print a stored backup
+netctl exec <device> '<json>'        run an action, for example:
+    '{"type":"set_interface_admin","interface":"Gi1/0/5","up":false}'
+    '{"type":"set_access_vlan","interface":"Gi1/0/5","vlan":30}'
+    '{"type":"set_firewall_rule_enabled","id":"12","enabled":false}'
+    '{"type":"run_command","command":"show ip route"}'
+    '{"type":"push_config","lines":["interface Gi1/0/5","description printer"],"save":true}'
+    '{"type":"reboot","target":"AA-BB-CC-DD-EE-FF"}'
+    '{"type":"api_request","method":"GET","path":"/api/v2/monitor/system/status"}'
+```
+
+Use `-c path/to/netctl.toml` to pick another config file. `RUST_LOG=netctl=debug` shows more detail.
+
+## Device setup notes
+
+- **Cisco:** a privilege-15 user (or `enable_password`), SNMP v2c/v3. For RESTCONF on IOS-XE: `restconf` and `ip http secure-server`, then `restconf = true`. Old IOS needs `legacy_algorithms = true` under `[device.ssh]`.
+- **FortiGate:** System → Administrators → Create New → REST API Admin; put the token in an env var and reference it as `api_token`. Trusted hosts on the API admin must include the netctl server.
+- **OPNsense:** System → Access → Users → (user) → API keys. For SNMP install `os-net-snmp`.
+- **Omada:** Global → Settings → Platform Integration → Open API → Add new app (Client mode, admin role). Use the Interface Access Address as `base_url`, plus Omada ID, Client ID and Client Secret.
+- **TP-Link standalone switch:** enable SSH and SNMP in the web UI. Many models need `legacy_algorithms = true`.
+- **Aruba Instant:** on the VC, `allow-rest-api` (Instant 8.x). The REST API listens on port 4343.
+
+## Backups
+
+Backups are stored in the SQLite database in `data_dir`. Policy, from `[server.backup]` or a
+per-device `[device.backup]`:
+
+| Key | Meaning |
+|---|---|
+| `enabled` | turn scheduled backups on or off |
+| `interval_hours` | back up every N hours |
+| `at` | fixed local times, e.g. `["02:00", "14:00"]`; wins over `interval_hours` |
+| `keep_last` | keep at most N backups per device (0 = unlimited) |
+| `max_age_days` | delete backups older than N days (0 = never); the newest is always kept |
+| `skip_unchanged` | don't store a scheduled backup identical to the previous one |
+
+Download a backup from the device's Backups tab (or the Backups page), or `netctl show-backup <id> > file`.
+
+## Security
+
+- The HTTP API requires the bearer token from `api_token_env` (refuses to start without it unless `allow_no_auth = true`).
+- SSH host keys are pinned on first connect in `data_dir/known_hosts.json`; a changed key is refused until you delete that entry.
+- Device credentials come only from environment variables or files.
+- netctl serves plain HTTP; use a reverse proxy (Caddy, nginx) for TLS if it is reachable from other machines.
+
+## Layout
+
+```
+src/main.rs            CLI
+src/config.rs          inventory and policy
+src/engine.rs          poller, backup scheduler, audit
+src/store.rs           SQLite storage, rates, retention
+src/snmp.rs            SNMP collector
+src/ssh.rs             SSH CLI engine and vendor dialects
+src/drivers/*.rs       Cisco, FortiGate, OPNsense, Omada, TP-Link, Aruba Instant
+src/web.rs             HTTP API
+web/                   dashboard (embedded at build time)
+```
+
+See [CHANGELOG.md](CHANGELOG.md) for versions and known limitations.

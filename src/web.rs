@@ -1,0 +1,432 @@
+//! HTTP API + embedded single-page dashboard.
+
+use crate::engine::Engine;
+use crate::model::Action;
+use crate::store::now;
+use axum::body::Body;
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use rust_embed::RustEmbed;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+#[derive(RustEmbed)]
+#[folder = "web/"]
+struct Assets;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub engine: Arc<Engine>,
+    pub token: Option<String>,
+}
+
+type Res = Result<Response, ApiError>;
+
+pub struct ApiError(StatusCode, String);
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({ "error": self.1 }))).into_response()
+    }
+}
+
+impl From<anyhow::Error> for ApiError {
+    fn from(e: anyhow::Error) -> Self {
+        let msg = format!("{e:#}");
+        let code = if msg.starts_with("unknown device") { StatusCode::NOT_FOUND } else { StatusCode::BAD_GATEWAY };
+        ApiError(code, msg)
+    }
+}
+
+fn ok(v: impl serde::Serialize) -> Res {
+    Ok(Json(v).into_response())
+}
+
+pub fn router(state: AppState) -> Router {
+    let api = Router::new()
+        .route("/summary", get(summary))
+        .route("/devices", get(devices))
+        .route("/devices/{name}", get(device))
+        .route("/devices/{name}/poll", post(poll))
+        .route("/devices/{name}/series", get(series))
+        .route("/devices/{name}/port", get(port_series))
+        .route("/devices/{name}/actions", post(action))
+        .route("/devices/{name}/backups", get(device_backups).post(backup_now))
+        .route("/backups", get(all_backups))
+        .route("/backups/run-all", post(backup_all))
+        .route("/backups/{id}", get(backup).delete(delete_backup))
+        .route("/backups/{id}/download", get(download_backup))
+        .route("/backups/{id}/diff", get(diff_backup))
+        .route("/topology", get(topology))
+        .route("/events", get(events))
+        .route("/audit", get(audit))
+        .layer(middleware::from_fn_with_state(state.clone(), auth));
+    Router::new().nest("/api", api).fallback(static_file).with_state(state)
+}
+
+async fn auth(State(st): State<AppState>, req: Request, next: Next) -> Response {
+    if let Some(tok) = &st.token {
+        let given = req
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .unwrap_or("");
+        if !constant_time_eq(given.as_bytes(), tok.as_bytes()) {
+            return ApiError(StatusCode::UNAUTHORIZED, "missing or wrong API token".into()).into_response();
+        }
+    }
+    next.run(req).await
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+async fn static_file(uri: axum::http::Uri) -> Response {
+    let path = uri.path().trim_start_matches('/');
+    let path = if path.is_empty() { "index.html" } else { path };
+    match Assets::get(path).or_else(|| Assets::get("index.html")) {
+        Some(f) => {
+            let mime = mime_guess::from_path(if Assets::get(path).is_some() { path } else { "index.html" }).first_or_octet_stream();
+            let mut r = Response::new(Body::from(f.data.into_owned()));
+            r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_str(mime.as_ref()).unwrap());
+            r.headers_mut().insert("X-Content-Type-Options", HeaderValue::from_static("nosniff"));
+            r.headers_mut().insert(
+                "Content-Security-Policy",
+                HeaderValue::from_static("default-src 'self'; style-src 'self'; img-src 'self' data:; frame-ancestors 'none'"),
+            );
+            r
+        }
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+// ----------------------------------------------------------------------------------------
+
+fn device_row(st: &AppState, name: &str) -> anyhow::Result<Value> {
+    let node = st.engine.node(name)?;
+    let s = st.engine.store.state(name)?;
+    let snap = s.as_ref().and_then(|s| s.snapshot.as_ref());
+    let ports_up = snap.map(|s| s.interfaces.iter().filter(|i| i.oper_up == Some(true)).count());
+    let ports = snap.map(|s| s.interfaces.len());
+    Ok(json!({
+        "name": name,
+        "kind": node.cfg.kind,
+        "host": node.cfg.host,
+        "site": node.cfg.site,
+        "tags": node.cfg.tags,
+        "capabilities": node.capabilities(),
+        "status": match &s { None => "pending", Some(s) if s.ok => "up", Some(_) => "down" },
+        "last_poll": s.as_ref().map(|s| s.ts),
+        "error": s.as_ref().and_then(|s| s.error.clone()),
+        "facts": snap.map(|s| &s.facts),
+        "ports": ports, "ports_up": ports_up,
+        "managed": snap.map(|s| s.managed.len()),
+        "managed_online": snap.map(|s| s.managed.iter().filter(|m| m.online == Some(true)).count()),
+        "clients": snap.map(|s| s.clients.len()),
+        "warnings": snap.map(|s| &s.warnings),
+        "last_backup": st.engine.store.last_backup_ts(name)?,
+    }))
+}
+
+async fn summary(State(st): State<AppState>) -> Res {
+    let mut up = 0;
+    let mut down = 0;
+    let mut pending = 0;
+    let (mut ports, mut ports_up, mut managed, mut managed_on, mut clients) = (0, 0, 0, 0, 0);
+    for name in st.engine.nodes.keys() {
+        match st.engine.store.state(name)? {
+            None => pending += 1,
+            Some(s) if !s.ok => down += 1,
+            Some(s) => {
+                up += 1;
+                if let Some(sn) = s.snapshot {
+                    ports += sn.interfaces.len();
+                    ports_up += sn.interfaces.iter().filter(|i| i.oper_up == Some(true)).count();
+                    managed += sn.managed.len();
+                    managed_on += sn.managed.iter().filter(|m| m.online == Some(true)).count();
+                    clients += sn.clients.len();
+                }
+            }
+        }
+    }
+    ok(json!({
+        "devices": st.engine.nodes.len(), "up": up, "down": down, "pending": pending,
+        "ports": ports, "ports_up": ports_up, "managed": managed, "managed_online": managed_on,
+        "clients": clients, "version": env!("CARGO_PKG_VERSION"),
+        "events": st.engine.store.events(None, 15)?,
+    }))
+}
+
+async fn devices(State(st): State<AppState>) -> Res {
+    let rows: Vec<Value> = st.engine.nodes.keys().map(|n| device_row(&st, n)).collect::<anyhow::Result<_>>()?;
+    ok(rows)
+}
+
+async fn device(State(st): State<AppState>, Path(name): Path<String>) -> Res {
+    let mut row = device_row(&st, &name)?;
+    let s = st.engine.store.state(&name)?;
+    let rates = st.engine.store.current_rates(&name)?;
+    if let Some(snap) = s.and_then(|s| s.snapshot) {
+        let ifs: Vec<Value> = snap
+            .interfaces
+            .iter()
+            .map(|i| {
+                let mut v = serde_json::to_value(i).unwrap();
+                if let Some((a, b)) = rates.get(&i.name) {
+                    v["in_bps"] = json!(a);
+                    v["out_bps"] = json!(b);
+                }
+                v
+            })
+            .collect();
+        row["interfaces"] = json!(ifs);
+        row["neighbors"] = json!(snap.neighbors);
+        row["managed_devices"] = json!(snap.managed);
+        row["client_list"] = json!(snap.clients);
+        row["firewall_rules"] = json!(snap.firewall_rules);
+        row["sources"] = json!(snap.sources);
+    }
+    row["backup_policy"] = json!({
+        "enabled": st.engine.backup_policy(&name).enabled,
+        "interval_hours": st.engine.backup_policy(&name).interval_hours,
+        "at": st.engine.backup_policy(&name).at,
+        "keep_last": st.engine.backup_policy(&name).keep_last,
+        "max_age_days": st.engine.backup_policy(&name).max_age_days,
+    });
+    ok(row)
+}
+
+async fn poll(State(st): State<AppState>, Path(name): Path<String>) -> Res {
+    st.engine.poll_one(&name).await?;
+    ok(device_row(&st, &name)?)
+}
+
+#[derive(Deserialize)]
+struct RangeQ {
+    hours: Option<i64>,
+    #[serde(rename = "if")]
+    ifname: Option<String>,
+}
+
+async fn series(State(st): State<AppState>, Path(name): Path<String>, Query(q): Query<RangeQ>) -> Res {
+    st.engine.node(&name)?;
+    let since = now() - q.hours.unwrap_or(24).clamp(1, 24 * 400) * 3600;
+    ok(st.engine.store.dev_series(&name, since)?)
+}
+
+async fn port_series(State(st): State<AppState>, Path(name): Path<String>, Query(q): Query<RangeQ>) -> Res {
+    st.engine.node(&name)?;
+    let ifname = q.ifname.ok_or(ApiError(StatusCode::BAD_REQUEST, "missing ?if=".into()))?;
+    let since = now() - q.hours.unwrap_or(24).clamp(1, 24 * 400) * 3600;
+    ok(st.engine.store.port_rates(&name, &ifname, since)?)
+}
+
+async fn action(State(st): State<AppState>, Path(name): Path<String>, Json(a): Json<Action>) -> Res {
+    if matches!(a, Action::BackupConfig) {
+        let id = st.engine.backup(&name, "manual").await?;
+        return ok(json!({"ok": true, "output": format!("backup saved as #{}", id.unwrap_or_default()), "backup_id": id}));
+    }
+    let r = st.engine.execute(&name, &a, "web").await?;
+    // Refresh state after a change so the UI shows the result.
+    if a.is_mutating() && r.ok {
+        let e = st.engine.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            let _ = e.poll_one(&name).await;
+        });
+    }
+    ok(r)
+}
+
+async fn device_backups(State(st): State<AppState>, Path(name): Path<String>) -> Res {
+    st.engine.node(&name)?;
+    ok(st.engine.store.list_backups(Some(&name))?)
+}
+
+async fn backup_now(State(st): State<AppState>, Path(name): Path<String>) -> Res {
+    let id = st.engine.backup(&name, "manual").await?;
+    ok(json!({ "backup_id": id }))
+}
+
+async fn backup_all(State(st): State<AppState>) -> Res {
+    let mut results = BTreeMap::new();
+    let mut tasks = Vec::new();
+    for name in st.engine.nodes.keys().cloned() {
+        let e = st.engine.clone();
+        tasks.push((name.clone(), tokio::spawn(async move { e.backup(&name, "manual").await })));
+    }
+    for (name, t) in tasks {
+        let r = match t.await {
+            Ok(Ok(id)) => json!({"ok": true, "backup_id": id}),
+            Ok(Err(e)) => json!({"ok": false, "error": format!("{e:#}")}),
+            Err(e) => json!({"ok": false, "error": e.to_string()}),
+        };
+        results.insert(name, r);
+    }
+    ok(results)
+}
+
+async fn all_backups(State(st): State<AppState>) -> Res {
+    ok(st.engine.store.list_backups(None)?)
+}
+
+async fn backup(State(st): State<AppState>, Path(id): Path<i64>) -> Res {
+    match st.engine.store.get_backup(id)? {
+        Some((meta, content)) => ok(json!({"meta": meta, "content": content})),
+        None => Err(ApiError(StatusCode::NOT_FOUND, format!("no backup #{id}"))),
+    }
+}
+
+async fn delete_backup(State(st): State<AppState>, Path(id): Path<i64>) -> Res {
+    let meta = st.engine.store.get_backup(id)?.map(|(m, _)| m);
+    if !st.engine.store.delete_backup(id)? {
+        return Err(ApiError(StatusCode::NOT_FOUND, format!("no backup #{id}")));
+    }
+    if let Some(m) = meta {
+        st.engine.store.audit(&m.device, &format!("delete backup #{id}"), true, "", "web")?;
+    }
+    ok(json!({"deleted": id}))
+}
+
+async fn download_backup(State(st): State<AppState>, Path(id): Path<i64>) -> Res {
+    let Some((meta, content)) = st.engine.store.get_backup(id)? else {
+        return Err(ApiError(StatusCode::NOT_FOUND, format!("no backup #{id}")));
+    };
+    let ext = if content.trim_start().starts_with("<?xml") { "xml" } else if content.trim_start().starts_with('{') { "json" } else { "cfg" };
+    let when = chrono::DateTime::from_timestamp(meta.ts, 0).map(|d| d.format("%Y%m%d-%H%M%S").to_string()).unwrap_or_default();
+    let safe: String = meta.device.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+    let mut h = HeaderMap::new();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
+    h.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_str(&format!("attachment; filename=\"{safe}_{when}_{id}.{ext}\"")).unwrap(),
+    );
+    Ok((h, content).into_response())
+}
+
+#[derive(Deserialize)]
+struct DiffQ {
+    against: Option<i64>,
+}
+
+async fn diff_backup(State(st): State<AppState>, Path(id): Path<i64>, Query(q): Query<DiffQ>) -> Res {
+    let Some((meta, new)) = st.engine.store.get_backup(id)? else {
+        return Err(ApiError(StatusCode::NOT_FOUND, format!("no backup #{id}")));
+    };
+    let other = match q.against {
+        Some(o) => st.engine.store.get_backup(o)?,
+        None => {
+            let list = st.engine.store.list_backups(Some(&meta.device))?;
+            let pos = list.iter().position(|b| b.id == id);
+            match pos.and_then(|p| list.get(p + 1)) {
+                Some(prev) => st.engine.store.get_backup(prev.id)?,
+                None => None,
+            }
+        }
+    };
+    let Some((ometa, old)) = other else { return ok(json!({"diff": "", "note": "no earlier backup to compare with"})) };
+    let diff = similar::TextDiff::from_lines(&old, &new)
+        .unified_diff()
+        .context_radius(3)
+        .header(&format!("#{} ({})", ometa.id, ometa.ts), &format!("#{} ({})", meta.id, meta.ts))
+        .to_string();
+    ok(json!({"diff": diff, "from": ometa.id, "to": meta.id}))
+}
+
+async fn topology(State(st): State<AppState>) -> Res {
+    // Aliases so neighbour names (sysName, hostname, IP) resolve to inventory names.
+    let mut alias: HashMap<String, String> = HashMap::new();
+    let mut snaps = BTreeMap::new();
+    for (name, node) in &st.engine.nodes {
+        alias.insert(name.to_lowercase(), name.clone());
+        alias.insert(node.cfg.host.to_lowercase(), name.clone());
+        if let Some(s) = st.engine.store.state(name)? {
+            if let Some(snap) = s.snapshot {
+                if let Some(h) = &snap.facts.hostname {
+                    alias.insert(h.to_lowercase(), name.clone());
+                    alias.insert(h.split('.').next().unwrap_or(h).to_lowercase(), name.clone());
+                }
+                snaps.insert(name.clone(), (s.ok, snap));
+                continue;
+            }
+            snaps.insert(name.clone(), (s.ok, Default::default()));
+        }
+    }
+    let resolve = |n: &str, ip: Option<&String>| -> String {
+        let l = n.to_lowercase();
+        alias
+            .get(&l)
+            .or_else(|| alias.get(l.split('.').next().unwrap_or(&l)))
+            .or_else(|| ip.and_then(|i| alias.get(i)))
+            .cloned()
+            .unwrap_or_else(|| n.to_string())
+    };
+    let mut nodes: BTreeMap<String, Value> = BTreeMap::new();
+    for (name, node) in &st.engine.nodes {
+        let status = snaps.get(name).map(|(ok, _)| if *ok { "up" } else { "down" }).unwrap_or("pending");
+        nodes.insert(name.clone(), json!({"id": name, "kind": node.cfg.kind, "status": status, "managed": false}));
+    }
+    let mut edges: BTreeMap<(String, String), Value> = BTreeMap::new();
+    let mut add_edge = |a: String, b: String, label: String, proto: &str| {
+        if a == b {
+            return;
+        }
+        let key = if a < b { (a.clone(), b.clone()) } else { (b.clone(), a.clone()) };
+        edges.entry(key).or_insert(json!({"source": a, "target": b, "label": label, "protocol": proto}));
+    };
+    for (name, (_, snap)) in &snaps {
+        for m in &snap.managed {
+            let id = resolve(&m.name, m.ip.as_ref());
+            nodes.entry(id.clone()).or_insert(json!({
+                "id": id, "kind": m.kind, "status": match m.online { Some(true) => "up", Some(false) => "down", None => "unknown" },
+                "managed": true, "parent": name
+            }));
+            if m.uplink.is_none() {
+                add_edge(name.clone(), id, "managed".into(), "controller");
+            }
+        }
+        for n in &snap.neighbors {
+            if n.protocol.ends_with("-uplink") {
+                let a = resolve(&n.local_port, None);
+                let b = resolve(&n.remote_name, n.remote_ip.as_ref());
+                nodes.entry(b.clone()).or_insert(json!({"id": b, "kind": null, "status": "unknown", "managed": false, "external": true}));
+                add_edge(a, b, n.remote_port.clone().unwrap_or_default(), &n.protocol);
+                continue;
+            }
+            let b = resolve(&n.remote_name, n.remote_ip.as_ref());
+            nodes.entry(b.clone()).or_insert(json!({"id": b, "kind": null, "status": "unknown", "managed": false, "external": true}));
+            add_edge(
+                name.clone(),
+                b,
+                format!("{} ↔ {}", n.local_port, n.remote_port.clone().unwrap_or_default()),
+                &n.protocol,
+            );
+        }
+    }
+    ok(json!({"nodes": nodes.into_values().collect::<Vec<_>>(), "edges": edges.into_values().collect::<Vec<_>>()}))
+}
+
+#[derive(Deserialize)]
+struct EventQ {
+    device: Option<String>,
+    limit: Option<i64>,
+}
+
+async fn events(State(st): State<AppState>, Query(q): Query<EventQ>) -> Res {
+    ok(st.engine.store.events(q.device.as_deref(), q.limit.unwrap_or(200).clamp(1, 5000))?)
+}
+
+async fn audit(State(st): State<AppState>, Query(q): Query<EventQ>) -> Res {
+    ok(st.engine.store.audit_log(q.limit.unwrap_or(200).clamp(1, 5000))?)
+}

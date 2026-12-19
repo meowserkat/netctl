@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>netctl</title>
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head>
+<body class="viz-root">
+<header class="top">
+  <a class="brand" href="#/">netctl</a>
+  <nav>
+    <a href="#/" data-nav="overview">Overview</a>
+    <a href="#/topology" data-nav="topology">Topology</a>
+    <a href="#/backups" data-nav="backups">Backups</a>
+    <a href="#/events" data-nav="events">Events</a>
+    <a href="#/audit" data-nav="audit">Audit log</a>
+  </nav>
+  <span class="spacer"></span>
+  <button id="theme" class="ghost" type="button" title="Switch light/dark">Theme</button>
+  <button id="logout" class="ghost" type="button">Sign out</button>
+</header>
+<main id="main"></main>
+<dialog id="modal"><form method="dialog" id="modal-form"></form></dialog>
+<div id="tooltip" class="tooltip" hidden></div>
+<div id="toast" class="toast" hidden></div>
+</body>
+</html>

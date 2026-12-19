@@ -1,0 +1,238 @@
+//! Shared application state plus the background poller and the backup scheduler.
+
+use crate::config::{BackupPolicy, Config};
+use crate::drivers::Node;
+use crate::model::{Action, ActionResult};
+use crate::store::{self, Store};
+use anyhow::{Context, Result, bail};
+use chrono::{Local, NaiveTime, TimeZone};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::{Mutex, Semaphore};
+
+pub struct Engine {
+    pub cfg: Config,
+    pub nodes: BTreeMap<String, Arc<Node>>,
+    pub store: Arc<Store>,
+    /// Last scheduled backup attempt per device (unix seconds), to space out retries.
+    backup_attempts: Mutex<HashMap<String, i64>>,
+    /// Serialises actions per device so two changes never interleave on one CLI.
+    locks: HashMap<String, Arc<Mutex<()>>>,
+}
+
+impl Engine {
+    pub fn new(cfg: Config) -> Result<Arc<Engine>> {
+        std::fs::create_dir_all(&cfg.server.data_dir).with_context(|| format!("creating {}", cfg.server.data_dir.display()))?;
+        crate::ssh::init_known_hosts(&cfg.server.data_dir);
+        let store = Arc::new(Store::open(&cfg.server.data_dir.join("netctl.db"))?);
+        let mut nodes = BTreeMap::new();
+        let mut locks = HashMap::new();
+        for d in &cfg.devices {
+            let node = Node::new(d.clone()).with_context(|| format!("device {}", d.name))?;
+            nodes.insert(d.name.clone(), Arc::new(node));
+            locks.insert(d.name.clone(), Arc::new(Mutex::new(())));
+        }
+        Ok(Arc::new(Engine { cfg, nodes, store, backup_attempts: Mutex::new(HashMap::new()), locks }))
+    }
+
+    pub fn node(&self, name: &str) -> Result<&Arc<Node>> {
+        self.nodes.get(name).with_context(|| format!("unknown device {name:?}"))
+    }
+
+    pub fn backup_policy(&self, name: &str) -> BackupPolicy {
+        self.nodes.get(name).and_then(|n| n.cfg.backup.clone()).unwrap_or_else(|| self.cfg.server.backup.clone())
+    }
+
+    pub async fn poll_one(&self, name: &str) -> Result<()> {
+        let node = self.node(name)?.clone();
+        let res = node.poll().await;
+        if let Err(e) = &res {
+            tracing::warn!("poll {name}: {e:#}");
+        }
+        self.store.record_poll(name, &res)
+    }
+
+    pub async fn poll_all(self: &Arc<Self>) {
+        let sem = Arc::new(Semaphore::new(self.cfg.server.poll_concurrency.max(1)));
+        let mut tasks = Vec::new();
+        for name in self.nodes.keys().cloned() {
+            let me = self.clone();
+            let sem = sem.clone();
+            tasks.push(tokio::spawn(async move {
+                let _p = sem.acquire().await;
+                if let Err(e) = me.poll_one(&name).await {
+                    tracing::error!("recording poll of {name}: {e:#}");
+                }
+            }));
+        }
+        for t in tasks {
+            let _ = t.await;
+        }
+    }
+
+    /// Run an action with audit logging. Backups are stored and retention applied.
+    pub async fn execute(&self, name: &str, action: &Action, actor: &str) -> Result<ActionResult> {
+        let node = self.node(name)?.clone();
+        let _guard = self.locks[name].lock().await;
+        let res = node.execute(action).await;
+        let summary = serde_json::to_string(action).unwrap_or_default();
+        match &res {
+            Ok(r) => self.store.audit(name, &summary, r.ok, &r.output, actor)?,
+            Err(e) => self.store.audit(name, &summary, false, &format!("{e:#}"), actor)?,
+        }
+        if action.is_mutating() {
+            let ok = res.as_ref().map(|r| r.ok).unwrap_or(false);
+            self.store.event(name, if ok { "info" } else { "warning" }, &format!("{} by {actor}: {}", action.name(), if ok { "ok" } else { "failed" }))?;
+        }
+        res
+    }
+
+    /// Pull and store a configuration backup. Returns the new backup id, or None when the
+    /// config was unchanged and the policy skips duplicates.
+    pub async fn backup(&self, name: &str, trigger: &str) -> Result<Option<i64>> {
+        let policy = self.backup_policy(name);
+        let r = self.execute(name, &Action::BackupConfig, trigger).await?;
+        let Some(cfg) = r.config else { bail!("driver returned no configuration") };
+        let skip = policy.skip_unchanged && trigger == "schedule";
+        let id = self.store.add_backup(name, &cfg, trigger, skip)?;
+        let pruned = self.store.prune_backups(name, policy.keep_last, policy.max_age_days)?;
+        if pruned > 0 {
+            tracing::info!("{name}: pruned {pruned} old backup(s)");
+        }
+        match id {
+            Some(id) => self.store.event(name, "info", &format!("configuration backup #{id} saved ({trigger})"))?,
+            None => tracing::debug!("{name}: configuration unchanged, scheduled backup skipped"),
+        }
+        Ok(id)
+    }
+
+    /// Is a scheduled backup due for this device?
+    fn backup_due(&self, policy: &BackupPolicy, last_backup: Option<i64>, last_attempt: Option<i64>, now: i64) -> bool {
+        if !policy.enabled {
+            return false;
+        }
+        // Don't hammer a device whose backups fail: retry at most hourly.
+        if last_attempt.is_some_and(|a| now - a < 3600) {
+            return false;
+        }
+        let reference = last_backup.max(last_attempt).unwrap_or(0);
+        if !policy.at.is_empty() {
+            // Most recent scheduled slot (today or yesterday) at or before now.
+            let today = Local::now().date_naive();
+            let mut latest_slot = 0;
+            for t in &policy.at {
+                let Ok(tm) = NaiveTime::parse_from_str(t, "%H:%M") else { continue };
+                for day in [today, today.pred_opt().unwrap_or(today)] {
+                    if let Some(dt) = Local.from_local_datetime(&day.and_time(tm)).earliest() {
+                        let ts = dt.timestamp();
+                        if ts <= now && ts > latest_slot {
+                            latest_slot = ts;
+                        }
+                    }
+                }
+            }
+            return latest_slot > 0 && reference < latest_slot;
+        }
+        policy.interval_hours > 0 && now - reference >= policy.interval_hours as i64 * 3600
+    }
+
+    pub async fn run_due_backups(self: &Arc<Self>) {
+        let now = store::now();
+        for name in self.nodes.keys() {
+            let policy = self.backup_policy(name);
+            let last = self.store.last_backup_ts(name).ok().flatten();
+            let attempt = self.backup_attempts.lock().await.get(name).copied();
+            if !self.backup_due(&policy, last, attempt, now) {
+                continue;
+            }
+            self.backup_attempts.lock().await.insert(name.clone(), now);
+            let me = self.clone();
+            let name = name.clone();
+            tokio::spawn(async move {
+                match me.backup(&name, "schedule").await {
+                    Ok(_) => {}
+                    Err(e) if format!("{e:#}").contains("is not supported") => {
+                        // Device has no way to export its config (e.g. SNMP-only); stay quiet.
+                        tracing::debug!("{name}: no backup method: {e:#}");
+                    }
+                    Err(e) => {
+                        tracing::warn!("scheduled backup of {name} failed: {e:#}");
+                        let _ = me.store.event(&name, "warning", &format!("scheduled backup failed: {e:#}"));
+                    }
+                }
+            });
+        }
+    }
+
+    /// Background loops: polling, backup schedule, housekeeping.
+    pub fn spawn_background(self: &Arc<Self>) {
+        let me = self.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(me.cfg.server.poll_interval_secs.max(30)));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                me.poll_all().await;
+            }
+        });
+        let me = self.clone();
+        tokio::spawn(async move {
+            // first check shortly after start, then every minute
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            let mut tick = tokio::time::interval(Duration::from_secs(60));
+            loop {
+                tick.tick().await;
+                me.run_due_backups().await;
+            }
+        });
+        let me = self.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(3600));
+            loop {
+                tick.tick().await;
+                if let Err(e) = me.store.prune_samples(me.cfg.server.retention_days) {
+                    tracing::warn!("pruning samples: {e:#}");
+                }
+                for name in me.nodes.keys() {
+                    let p = me.backup_policy(name);
+                    let _ = me.store.prune_backups(name, p.keep_last, p.max_age_days);
+                }
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn engine(tag: &str) -> Arc<Engine> {
+        let dir = std::env::temp_dir().join(format!("netctl-test-{}-{tag}", std::process::id()));
+        let cfg: Config = toml::from_str(&format!("[server]\ndata_dir = {:?}\n", dir.display().to_string())).unwrap();
+        Engine::new(cfg).unwrap()
+    }
+
+    #[test]
+    fn interval_schedule() {
+        let e = engine("interval");
+        let p = BackupPolicy { interval_hours: 24, ..Default::default() };
+        let now = 1_000_000;
+        assert!(e.backup_due(&p, None, None, now));
+        assert!(!e.backup_due(&p, Some(now - 3600), None, now));
+        assert!(e.backup_due(&p, Some(now - 25 * 3600), None, now));
+        assert!(!e.backup_due(&p, Some(now - 25 * 3600), Some(now - 60), now), "recent failed attempt delays retry");
+        assert!(!e.backup_due(&BackupPolicy { enabled: false, ..p }, None, None, now));
+    }
+
+    #[test]
+    fn time_of_day_schedule() {
+        let e = engine("tod");
+        let now = Local::now().timestamp();
+        let p = BackupPolicy { at: vec!["00:00".into()], ..Default::default() };
+        // never backed up -> due (midnight today has passed)
+        assert!(e.backup_due(&p, None, None, now));
+        // backed up a minute ago -> not due
+        assert!(!e.backup_due(&p, Some(now - 60), None, now));
+    }
+}
