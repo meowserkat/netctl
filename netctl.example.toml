@@ -1,8 +1,9 @@
-# netctl inventory. Copy to netctl.toml and edit.
+# netctl settings. Copy to netctl.toml and edit. This file is optional: devices can
+# also be added in the dashboard, where their credentials are stored encrypted.
 #
-# Secrets are never written here directly: each one is read from an environment
-# variable ({ env = "NAME" }) or a file ({ file = "/path" }). { value = "..." } also works
-# but is meant for labs only.
+# Secrets in this file are read from an environment variable ({ env = "NAME" }), a file
+# ({ file = "/path" }) or are encrypted ({ enc = "v1:..." }, from `netctl encrypt`).
+# { value = "..." } also works but is meant for labs only.
 
 [server]
 listen = "0.0.0.0:8080"          # put it behind a TLS reverse proxy if you expose it

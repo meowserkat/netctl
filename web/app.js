@@ -290,7 +290,7 @@ async function viewOverview() {
       { label: "APs/switches", num: true, get: (d) => (d.managed ? `${d.managed_online}/${d.managed}` : null) },
       { label: "Clients", num: true, get: (d) => d.clients || null },
       { label: "Last backup", get: (d) => fmtAgo(d.last_backup) },
-    ], rows, { onRow: (d) => (location.hash = "#/device/" + encodeURIComponent(d.name)), empty: "No devices match." }));
+    ], rows, { onRow: (d) => (location.hash = "#/device/" + encodeURIComponent(d.name)), empty: devs.length ? "No devices match." : "No devices yet. Use Add device to add your first one." }));
   };
   filter.addEventListener("input", render);
   render();
@@ -301,7 +301,8 @@ async function viewOverview() {
       tile("Managed APs & switches online", `${sum.managed_online} / ${sum.managed}`),
       tile("Clients", sum.clients),
     ),
-    h("div", { class: "card" }, h("div", { class: "toolbar" }, h("h2", {}, "Devices"), h("span", { class: "spacer" }), filter), listBox),
+    h("div", { class: "card" }, h("div", { class: "toolbar" }, h("h2", {}, "Devices"), h("span", { class: "spacer" }), filter,
+      h("button", { class: "primary", type: "button", onclick: () => (location.hash = "#/devices/new") }, "Add device")), listBox),
     h("div", { class: "card" }, h("h2", {}, "Recent events"), eventsTable(sum.events)),
     h("p", { class: "muted" }, "netctl " + sum.version),
   );
@@ -330,6 +331,8 @@ async function viewDevice(name, tab) {
       ...(d.capabilities || []).map((c) => h("span", { class: "badge" }, c)),
       h("span", { class: "spacer" }),
       h("button", { type: "button", onclick: async (e) => { e.target.disabled = true; try { await post(`/devices/${encodeURIComponent(name)}/poll`); toast("Polled " + name); route(); } catch (err) { toast(err.message, true); } finally { e.target.disabled = false; } } }, "Poll now"),
+      h("button", { type: "button", onclick: () => (location.hash = `#/device/${encodeURIComponent(name)}/edit`) }, d.editable ? "Edit…" : "Settings"),
+      d.editable ? h("button", { type: "button", class: "danger", onclick: () => deleteDevice(d) }, "Delete…") : null,
       h("button", { type: "button", class: "danger", onclick: () => doReboot(d) }, "Reboot…")),
     d.error ? h("p", { class: "sev critical" }, d.error) : null,
     ...(d.warnings || []).map((w) => h("p", { class: "sev warning" }, w)),
@@ -622,6 +625,203 @@ async function tabConsole(d, body) {
     h("div", { class: "card" }, h("h2", {}, "Output"), out)));
 }
 
+
+// ---- add / edit device
+const KIND_HELP = {
+  cisco_ios: "SSH for control (and monitoring if SNMP is off). SNMP recommended for graphs.",
+  fortigate: "REST API token for monitoring and control; SSH optional for commands; SNMP optional.",
+  opnsense: "API key and secret (System › Access › Users › API keys); SNMP optional (os-net-snmp).",
+  omada: "Omada Open API app (Global › Settings › Platform Integration › Open API).",
+  tplink_switch: "SNMP for monitoring, SSH (JetStream CLI) for control. Many models need legacy SSH algorithms.",
+  tplink_ap: "SNMP for monitoring, SSH for commands.",
+  aruba_instant: "REST API on the virtual controller (allow-rest-api, port 4343); SSH for configuration changes.",
+  snmp: "Monitoring over SNMP; port enable/disable needs a write community.",
+};
+
+async function viewDeviceForm(name) {
+  setNav("overview");
+  let cur = {}, editable = true;
+  if (name) {
+    const r = await api(`/devices/${encodeURIComponent(name)}/settings`);
+    cur = r.settings; editable = r.editable;
+  }
+  const ssh = cur.ssh || {}, snmp = cur.snmp || {}, om = cur.omada || {}, bk = cur.backup || null;
+  const el = {};
+  const field = (key, label, input, help) => {
+    el[key] = input;
+    input.id = "fld-" + key;
+    if (input.type === "checkbox") {
+      return h("div", { class: "fld check", "data-key": key }, h("label", { for: input.id, class: "inline" }, input, " " + label), help ? h("div", { class: "muted small" }, help) : null);
+    }
+    return h("div", { class: "fld", "data-key": key }, h("label", { for: input.id }, label), input, help ? h("div", { class: "muted small" }, help) : null);
+  };
+  const text = (v, ph) => { const i = h("input", { type: "text", placeholder: ph || "" }); if (v != null) i.value = v; return i; };
+  const num = (v, ph) => { const i = h("input", { type: "number", placeholder: ph || "" }); if (v != null) i.value = v; return i; };
+  const check = (v) => { const i = h("input", { type: "checkbox" }); i.checked = !!v; return i; };
+  const sel = (v, opts) => { const i = h("select", {}, ...opts.map(([val, l]) => h("option", { value: val }, l))); if (v != null) i.value = v; return i; };
+  const secret = (stored) => {
+    const i = h("input", { type: "password", autocomplete: "new-password" });
+    i.placeholder = stored ? `Saved (${stored.stored}). Leave blank to keep.` : "";
+    return i;
+  };
+  const kindSel = sel(cur.kind || "cisco_ios", Object.entries(KIND));
+  const help = h("p", { class: "muted" });
+  const nameIn = text(cur.name, "core-sw1");
+  if (name) nameIn.disabled = true;
+
+  const general = h("div", { class: "card" }, h("h2", {}, "Device"),
+    h("div", { class: "form-grid" },
+      field("name", "Name", nameIn, name ? "Names can't be changed." : "Unique; letters, numbers, dashes."),
+      field("kind", "Type", kindSel),
+      field("host", "Management address", text(cur.host, "10.0.0.2 or sw1.example.com")),
+      field("site", "Site", text(cur.site, "HQ")),
+      field("tags", "Tags", text((cur.tags || []).join(", "), "core, floor-2"), "Comma separated."),
+      field("api_port", "HTTPS API port", num(cur.api_port, "default for the type")),
+      field("verify_tls", "Verify TLS certificate", check(cur.verify_tls ?? false), "Most appliances use self-signed certificates; leave off unless yours has a trusted one.")),
+    help);
+
+  const sshCard = h("div", { class: "card", "data-sec": "ssh" }, h("h2", {}, "SSH"),
+    h("p", { class: "muted" }, "Leave the username empty to not use SSH."),
+    h("div", { class: "form-grid" },
+      field("ssh_username", "Username", text(ssh.username)),
+      field("ssh_password", "Password", secret(ssh.password)),
+      field("ssh_enable", "Enable password", secret(ssh.enable_password), "Cisco / TP-Link, if the user doesn't land in privileged mode."),
+      field("ssh_port", "Port", num(ssh.port ?? 22)),
+      field("ssh_legacy", "Allow legacy algorithms", check(ssh.legacy_algorithms), "SHA-1 key exchange, ssh-rsa and CBC ciphers for older firmware.")));
+
+  const snmpCard = h("div", { class: "card", "data-sec": "snmp" }, h("h2", {}, "SNMP"),
+    h("div", { class: "form-grid" },
+      field("snmp_version", "Version", sel(cur.snmp ? snmp.version || "2c" : "", [["", "Don't use SNMP"], ["1", "v1"], ["2c", "v2c"], ["3", "v3"]])),
+      field("snmp_port", "Port", num(snmp.port ?? 161)),
+      field("snmp_community", "Read community", secret(snmp.community)),
+      field("snmp_write", "Write community (optional)", secret(snmp.write_community), "Lets netctl enable/disable ports over SNMP."),
+      field("v3_user", "v3 user", text(snmp.v3_user)),
+      field("v3_auth_protocol", "v3 auth protocol", sel(snmp.v3_auth_protocol || "sha256", [["md5", "MD5"], ["sha1", "SHA-1"], ["sha224", "SHA-224"], ["sha256", "SHA-256"], ["sha384", "SHA-384"], ["sha512", "SHA-512"]])),
+      field("v3_auth_password", "v3 auth password", secret(snmp.v3_auth_password), "Leave empty for noAuthNoPriv."),
+      field("v3_priv_protocol", "v3 privacy protocol", sel(snmp.v3_priv_protocol || "aes128", [["des", "DES"], ["aes128", "AES-128"], ["aes192", "AES-192"], ["aes256", "AES-256"]])),
+      field("v3_priv_password", "v3 privacy password", secret(snmp.v3_priv_password), "Leave empty for authNoPriv.")));
+
+  const apiCard = h("div", { class: "card", "data-sec": "api" }, h("h2", {}, "Vendor API"),
+    h("div", { class: "form-grid" },
+      field("api_token", "FortiGate REST API token", secret(cur.api_token)),
+      field("api_key", "OPNsense API key", secret(cur.api_key)),
+      field("api_secret", "OPNsense API secret", secret(cur.api_secret)),
+      field("api_username", "Aruba Instant API username", text(cur.api_username, "admin")),
+      field("api_password", "Aruba Instant API password", secret(cur.api_password)),
+      field("restconf", "Use RESTCONF (IOS-XE)", check(cur.restconf), "Uses the SSH username and password.")));
+
+  const omadaCard = h("div", { class: "card", "data-sec": "omada" }, h("h2", {}, "Omada Open API"),
+    h("div", { class: "form-grid" },
+      field("om_base", "Interface access address", text(om.base_url, "https://10.0.0.5:8043")),
+      field("om_id", "Omada ID", text(om.omadac_id)),
+      field("om_client", "Client ID", text(om.client_id)),
+      field("om_secret", "Client secret", secret(om.client_secret)),
+      field("om_sites", "Only these sites", text((om.sites || []).join(", ")), "Comma separated; empty for all sites.")));
+
+  const bkCard = h("div", { class: "card" }, h("h2", {}, "Backups"),
+    h("div", { class: "form-grid" },
+      field("bk_custom", "Use a custom backup schedule for this device", check(!!bk)),
+      field("bk_enabled", "Scheduled backups on", check(bk ? bk.enabled : true)),
+      field("bk_interval", "Every N hours", num(bk ? bk.interval_hours : 24)),
+      field("bk_at", "Or at these times (HH:MM)", text(bk ? (bk.at || []).join(", ") : "", "02:00, 14:00")),
+      field("bk_keep", "Keep newest N backups (0 = all)", num(bk ? bk.keep_last : 30)),
+      field("bk_age", "Delete after N days (0 = never)", num(bk ? bk.max_age_days : 90))));
+
+  const show = (key, on) => { const f = el[key].closest(".fld"); f.hidden = !on; };
+  const refresh = () => {
+    const k = kindSel.value;
+    help.textContent = KIND_HELP[k] || "";
+    sshCard.hidden = k === "omada";
+    omadaCard.hidden = k !== "omada";
+    apiCard.hidden = !["fortigate", "opnsense", "aruba_instant", "cisco_ios"].includes(k);
+    show("api_token", k === "fortigate");
+    show("api_key", k === "opnsense"); show("api_secret", k === "opnsense");
+    show("api_username", k === "aruba_instant"); show("api_password", k === "aruba_instant");
+    show("restconf", k === "cisco_ios");
+    show("ssh_enable", ["cisco_ios", "tplink_switch"].includes(k));
+    show("api_port", ["fortigate", "opnsense", "aruba_instant", "cisco_ios"].includes(k));
+    show("verify_tls", k !== "snmp" && k !== "tplink_ap" && k !== "tplink_switch");
+    const v = el.snmp_version.value;
+    for (const key of ["snmp_port", "snmp_community", "snmp_write"]) show(key, v === "1" || v === "2c" || (key === "snmp_port" && v === "3"));
+    for (const key of ["v3_user", "v3_auth_protocol", "v3_auth_password", "v3_priv_protocol", "v3_priv_password"]) show(key, v === "3");
+    for (const key of ["bk_enabled", "bk_interval", "bk_at", "bk_keep", "bk_age"]) show(key, el.bk_custom.checked);
+  };
+  kindSel.addEventListener("change", refresh);
+  el.snmp_version.addEventListener("change", refresh);
+  el.bk_custom.addEventListener("change", refresh);
+
+  const list = (v) => v.split(",").map((x) => x.trim()).filter(Boolean);
+  const intOr = (v, d) => (v === "" || v == null ? d : parseInt(v, 10));
+  const sec = (input) => ({ value: input.value });
+  const collect = () => {
+    const k = kindSel.value;
+    const d = {
+      name: nameIn.value.trim(), kind: k, host: el.host.value.trim(),
+      site: el.site.value.trim() || null, tags: list(el.tags.value),
+      verify_tls: el.verify_tls.checked, restconf: k === "cisco_ios" && el.restconf.checked,
+    };
+    if (el.api_port.value) d.api_port = intOr(el.api_port.value);
+    if (k !== "omada" && el.ssh_username.value.trim()) {
+      d.ssh = { username: el.ssh_username.value.trim(), password: sec(el.ssh_password), enable_password: sec(el.ssh_enable),
+        port: intOr(el.ssh_port.value, 22), legacy_algorithms: el.ssh_legacy.checked };
+    }
+    const v = el.snmp_version.value;
+    if (v) {
+      d.snmp = { version: v, port: intOr(el.snmp_port.value, 161) };
+      if (v === "3") Object.assign(d.snmp, { v3_user: el.v3_user.value.trim(), v3_auth_protocol: el.v3_auth_protocol.value, v3_auth_password: sec(el.v3_auth_password), v3_priv_protocol: el.v3_priv_protocol.value, v3_priv_password: sec(el.v3_priv_password) });
+      else Object.assign(d.snmp, { community: sec(el.snmp_community), write_community: sec(el.snmp_write) });
+    }
+    if (k === "fortigate") d.api_token = sec(el.api_token);
+    if (k === "opnsense") { d.api_key = sec(el.api_key); d.api_secret = sec(el.api_secret); }
+    if (k === "aruba_instant") { if (el.api_username.value.trim()) d.api_username = el.api_username.value.trim(); d.api_password = sec(el.api_password); }
+    if (k === "omada") d.omada = { base_url: el.om_base.value.trim(), omadac_id: el.om_id.value.trim(), client_id: el.om_client.value.trim(), client_secret: sec(el.om_secret), sites: list(el.om_sites.value) };
+    if (el.bk_custom.checked) d.backup = { enabled: el.bk_enabled.checked, interval_hours: intOr(el.bk_interval.value, 24), at: list(el.bk_at.value), keep_last: intOr(el.bk_keep.value, 30), max_age_days: intOr(el.bk_age.value, 90), skip_unchanged: true };
+    return d;
+  };
+
+  const result = h("div");
+  const testBtn = h("button", { type: "button", onclick: async () => {
+    testBtn.disabled = true; testBtn.textContent = "Testing…";
+    result.replaceChildren(h("p", { class: "muted" }, "Contacting the device…"));
+    try {
+      const r = await post("/devices/test" + (name ? "?existing=" + encodeURIComponent(name) : ""), collect());
+      result.replaceChildren(r.ok
+        ? h("div", {}, h("p", { class: "sev ok" }, `Connected via ${r.sources.join(" + ") || "?"}: ${r.hostname || "?"}${r.model ? " · " + r.model : ""}${r.version ? " · " + r.version : ""}`),
+          h("p", { class: "muted" }, `${r.interfaces} interfaces, ${r.neighbors} neighbours, ${r.managed} managed devices, ${r.clients} clients.`),
+          ...r.warnings.map((w) => h("p", { class: "sev warning" }, w)))
+        : h("p", { class: "sev critical" }, r.error));
+    } catch (e) { result.replaceChildren(h("p", { class: "sev critical" }, e.message)); }
+    testBtn.disabled = false; testBtn.textContent = "Test connection";
+  } }, "Test connection");
+  const saveBtn = h("button", { type: "submit", class: "primary" }, name ? "Save changes" : "Add device");
+  const form = h("form", { onsubmit: async (e) => {
+    e.preventDefault();
+    saveBtn.disabled = true;
+    try {
+      const d = collect();
+      if (name) await api(`/devices/${encodeURIComponent(name)}`, { method: "PUT", body: JSON.stringify(d) });
+      else await post("/devices", d);
+      toast(name ? "Saved" : `Added ${d.name}; polling it now`);
+      location.hash = "#/device/" + encodeURIComponent(d.name);
+    } catch (err) { toast(err.message, true); saveBtn.disabled = false; }
+  } },
+    h("div", { class: "toolbar" }, h("h1", {}, name ? `Edit ${name}` : "Add a device"), h("span", { class: "spacer" })),
+    !editable ? h("p", { class: "sev warning" }, "This device is defined in netctl.toml and can only be changed there.") : null,
+    h("p", { class: "muted" }, "Passwords, communities and API keys are encrypted before they are saved."),
+    general, sshCard, snmpCard, apiCard, omadaCard, bkCard,
+    h("div", { class: "card" }, h("div", { class: "toolbar" }, testBtn, h("span", { class: "spacer" }),
+      h("button", { type: "button", onclick: () => history.back() }, "Cancel"), editable ? saveBtn : null), result));
+  main().replaceChildren(form);
+  refresh();
+  (name ? el.host : nameIn).focus();
+}
+
+async function deleteDevice(d) {
+  if (!(await confirmBox(`Delete ${d.name}?`, "The device and its saved credentials are removed from netctl. Its history and backups stay in the database.", "Delete"))) return;
+  try { await api(`/devices/${encodeURIComponent(d.name)}`, { method: "DELETE" }); toast("Deleted " + d.name); location.hash = "#/"; }
+  catch (e) { toast(e.message, true); }
+}
+
 // ---- topology
 async function viewTopology() {
   setNav("topology");
@@ -735,7 +935,9 @@ async function route() {
   $("#tooltip").hidden = true;
   const parts = location.hash.replace(/^#\/?/, "").split("/").map(decodeURIComponent);
   try {
-    if (parts[0] === "device" && parts[1]) await viewDevice(parts[1], parts[2]);
+    if (parts[0] === "devices" && parts[1] === "new") await viewDeviceForm(null);
+    else if (parts[0] === "device" && parts[1] && parts[2] === "edit") await viewDeviceForm(parts[1]);
+    else if (parts[0] === "device" && parts[1]) await viewDevice(parts[1], parts[2]);
     else if (parts[0] === "topology") await viewTopology();
     else if (parts[0] === "backups") await viewBackups();
     else if (parts[0] === "events") await viewEvents();

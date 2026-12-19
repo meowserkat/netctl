@@ -2,10 +2,10 @@
 //! each credential field names an environment variable (`*_env`) or a file (`*_file`).
 
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct Config {
     #[serde(default)]
     pub server: ServerConfig,
@@ -32,7 +32,7 @@ pub struct ServerConfig {
 
 /// Scheduled configuration backups and retention. Can be overridden per device
 /// with a `[device.backup]` table.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct BackupPolicy {
     pub enabled: bool,
@@ -90,13 +90,13 @@ pub enum DeviceKind {
     Snmp,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct DeviceConfig {
     pub name: String,
     pub kind: DeviceKind,
     /// Management address (IP or DNS name).
     pub host: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub site: Option<String>,
     #[serde(default)]
     pub tags: Vec<String>,
@@ -104,45 +104,47 @@ pub struct DeviceConfig {
     #[serde(default = "default_true")]
     pub verify_tls: bool,
     /// HTTPS port override for REST drivers.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_port: Option<u16>,
 
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh: Option<SshConfig>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snmp: Option<SnmpConfig>,
 
     // REST credentials (which ones apply depends on the kind)
     /// FortiGate REST API admin token.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_token: Option<Secret>,
     /// OPNsense API key and secret.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<Secret>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_secret: Option<Secret>,
     /// Aruba Instant / generic username+password for the REST API.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_username: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_password: Option<Secret>,
     /// Use RESTCONF on Cisco IOS-XE (needs `restconf` enabled on the box).
     #[serde(default)]
     pub restconf: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub omada: Option<OmadaConfig>,
     /// Per-device override of [server.backup].
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup: Option<BackupPolicy>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct SshConfig {
     pub username: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password: Option<Secret>,
     /// Private key file (OpenSSH format). Used before password if both are set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_file: Option<PathBuf>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enable_password: Option<Secret>,
     #[serde(default = "default_ssh_port")]
     pub port: u16,
@@ -154,21 +156,28 @@ pub struct SshConfig {
     pub legacy_algorithms: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct SnmpConfig {
     #[serde(default = "default_snmp_version")]
     pub version: String,
     /// v2c read community.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub community: Option<Secret>,
     /// v2c write community (enables port shut/no-shut over SNMP SET).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub write_community: Option<Secret>,
     /// v3 user-based security.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v3_user: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v3_auth_password: Option<Secret>,
     /// md5 | sha1 | sha224 | sha256 | sha384 | sha512
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v3_auth_protocol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v3_priv_password: Option<Secret>,
     /// des | aes128 | aes192 | aes256
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v3_priv_protocol: Option<String>,
     #[serde(default = "default_snmp_port")]
     pub port: u16,
@@ -176,7 +185,7 @@ pub struct SnmpConfig {
     pub timeout_secs: u64,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct OmadaConfig {
     /// Interface access address from the Open API page, e.g. https://10.0.0.5:8043
     pub base_url: String,
@@ -188,13 +197,15 @@ pub struct OmadaConfig {
     pub sites: Vec<String>,
 }
 
-/// Where to read a secret from. Accepts `{ env = "VAR" }`, `{ file = "/path" }`, or – for
-/// lab use only – `{ value = "..." }`.
-#[derive(Debug, Clone, Deserialize)]
+/// Where to read a secret from: `{ env = "VAR" }`, `{ file = "/path" }`, `{ enc = "v1:..." }`
+/// (encrypted), or – for lab use only – `{ value = "..." }`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum Secret {
     Env { env: String },
     File { file: PathBuf },
+    /// Encrypted with the install's master key (written by the dashboard or `netctl encrypt`).
+    Encrypted { enc: String },
     Value { value: String },
 }
 
@@ -206,6 +217,7 @@ impl Secret {
                 .with_context(|| format!("reading secret file {}", file.display()))?
                 .trim_end()
                 .to_string()),
+            Secret::Encrypted { enc } => crate::crypto::decrypt(enc),
             Secret::Value { value } => Ok(value.clone()),
         }
     }
@@ -232,6 +244,10 @@ fn default_snmp_timeout() -> u64 {
 
 impl Config {
     pub fn load(path: &Path) -> Result<Config> {
+        if !path.exists() {
+            tracing::warn!("{} not found; starting with default settings and no file-defined devices", path.display());
+            return Ok(Config::default());
+        }
         let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
         let cfg: Config = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
         cfg.validate()?;
@@ -244,37 +260,44 @@ impl Config {
             chrono::NaiveTime::parse_from_str(t, "%H:%M").with_context(|| format!("server.backup.at: bad time {t:?} (use HH:MM)"))?;
         }
         for d in &self.devices {
+            validate_device(d)?;
             if !seen.insert(d.name.as_str()) {
                 bail!("duplicate device name {:?}", d.name);
-            }
-            if let Some(b) = &d.backup {
-                for t in &b.at {
-                    chrono::NaiveTime::parse_from_str(t, "%H:%M").with_context(|| format!("{}: backup.at: bad time {t:?}", d.name))?;
-                }
-            }
-            if d.name.contains('/') {
-                bail!("device name {:?} must not contain '/'", d.name);
-            }
-            match d.kind {
-                DeviceKind::Fortigate if d.api_token.is_none() && d.ssh.is_none() && d.snmp.is_none() => {
-                    bail!("{}: fortigate needs api_token, ssh or snmp", d.name)
-                }
-                DeviceKind::Opnsense if (d.api_key.is_none() || d.api_secret.is_none()) && d.snmp.is_none() => {
-                    bail!("{}: opnsense needs api_key + api_secret, or snmp", d.name)
-                }
-                DeviceKind::Omada if d.omada.is_none() => bail!("{}: omada needs an [device.omada] table", d.name),
-                DeviceKind::Snmp if d.snmp.is_none() => bail!("{}: kind = snmp needs an [device.snmp] table", d.name),
-                DeviceKind::CiscoIos | DeviceKind::TplinkSwitch | DeviceKind::TplinkAp
-                    if d.ssh.is_none() && d.snmp.is_none() =>
-                {
-                    bail!("{}: needs ssh and/or snmp", d.name)
-                }
-                DeviceKind::ArubaInstant if d.api_password.is_none() && d.ssh.is_none() && d.snmp.is_none() => {
-                    bail!("{}: aruba_instant needs api_username/api_password, ssh or snmp", d.name)
-                }
-                _ => {}
             }
         }
         Ok(())
     }
+}
+
+/// Check one device entry (used for the config file and for devices added in the app).
+pub fn validate_device(d: &DeviceConfig) -> Result<()> {
+    if d.name.trim().is_empty() || d.host.trim().is_empty() {
+        bail!("a device needs a name and a host");
+    }
+    if d.name.contains('/') || d.name.trim() != d.name {
+        bail!("device name {:?} must not contain '/' or start/end with spaces", d.name);
+    }
+    if let Some(b) = &d.backup {
+        for t in &b.at {
+            chrono::NaiveTime::parse_from_str(t, "%H:%M").with_context(|| format!("{}: backup.at: bad time {t:?}", d.name))?;
+        }
+    }
+    match d.kind {
+        DeviceKind::Fortigate if d.api_token.is_none() && d.ssh.is_none() && d.snmp.is_none() => {
+            bail!("{}: fortigate needs an API token, SSH or SNMP", d.name)
+        }
+        DeviceKind::Opnsense if (d.api_key.is_none() || d.api_secret.is_none()) && d.snmp.is_none() => {
+            bail!("{}: opnsense needs an API key and secret, or SNMP", d.name)
+        }
+        DeviceKind::Omada if d.omada.is_none() => bail!("{}: omada needs the Omada Open API settings", d.name),
+        DeviceKind::Snmp if d.snmp.is_none() => bail!("{}: an SNMP device needs SNMP settings", d.name),
+        DeviceKind::CiscoIos | DeviceKind::TplinkSwitch | DeviceKind::TplinkAp if d.ssh.is_none() && d.snmp.is_none() => {
+            bail!("{}: needs SSH and/or SNMP", d.name)
+        }
+        DeviceKind::ArubaInstant if d.api_password.is_none() && d.ssh.is_none() && d.snmp.is_none() => {
+            bail!("{}: aruba_instant needs API username/password, SSH or SNMP", d.name)
+        }
+        _ => {}
+    }
+    Ok(())
 }

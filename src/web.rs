@@ -51,8 +51,10 @@ fn ok(v: impl serde::Serialize) -> Res {
 pub fn router(state: AppState) -> Router {
     let api = Router::new()
         .route("/summary", get(summary))
-        .route("/devices", get(devices))
-        .route("/devices/{name}", get(device))
+        .route("/devices", get(devices).post(add_device))
+        .route("/devices/test", post(test_device))
+        .route("/devices/{name}", get(device).put(update_device).delete(delete_device))
+        .route("/devices/{name}/settings", get(device_settings))
         .route("/devices/{name}/poll", post(poll))
         .route("/devices/{name}/series", get(series))
         .route("/devices/{name}/port", get(port_series))
@@ -136,6 +138,7 @@ fn device_row(st: &AppState, name: &str) -> anyhow::Result<Value> {
         "clients": snap.map(|s| s.clients.len()),
         "warnings": snap.map(|s| &s.warnings),
         "last_backup": st.engine.store.last_backup_ts(name)?,
+        "editable": st.engine.is_app_device(name),
     }))
 }
 
@@ -144,8 +147,8 @@ async fn summary(State(st): State<AppState>) -> Res {
     let mut down = 0;
     let mut pending = 0;
     let (mut ports, mut ports_up, mut managed, mut managed_on, mut clients) = (0, 0, 0, 0, 0);
-    for name in st.engine.nodes.keys() {
-        match st.engine.store.state(name)? {
+    for name in st.engine.names() {
+        match st.engine.store.state(&name)? {
             None => pending += 1,
             Some(s) if !s.ok => down += 1,
             Some(s) => {
@@ -161,7 +164,7 @@ async fn summary(State(st): State<AppState>) -> Res {
         }
     }
     ok(json!({
-        "devices": st.engine.nodes.len(), "up": up, "down": down, "pending": pending,
+        "devices": st.engine.names().len(), "up": up, "down": down, "pending": pending,
         "ports": ports, "ports_up": ports_up, "managed": managed, "managed_online": managed_on,
         "clients": clients, "version": env!("CARGO_PKG_VERSION"),
         "events": st.engine.store.events(None, 15)?,
@@ -169,7 +172,7 @@ async fn summary(State(st): State<AppState>) -> Res {
 }
 
 async fn devices(State(st): State<AppState>) -> Res {
-    let rows: Vec<Value> = st.engine.nodes.keys().map(|n| device_row(&st, n)).collect::<anyhow::Result<_>>()?;
+    let rows: Vec<Value> = st.engine.names().iter().map(|n| device_row(&st, n)).collect::<anyhow::Result<_>>()?;
     ok(rows)
 }
 
@@ -205,6 +208,53 @@ async fn device(State(st): State<AppState>, Path(name): Path<String>) -> Res {
         "max_age_days": st.engine.backup_policy(&name).max_age_days,
     });
     ok(row)
+}
+
+async fn add_device(State(st): State<AppState>, Json(v): Json<Value>) -> Res {
+    let name = st.engine.add_device(v, "web").await.map_err(bad_request)?;
+    ok(json!({"name": name}))
+}
+
+async fn update_device(State(st): State<AppState>, Path(name): Path<String>, Json(v): Json<Value>) -> Res {
+    st.engine.update_device(&name, v, "web").await.map_err(bad_request)?;
+    ok(json!({"name": name}))
+}
+
+async fn delete_device(State(st): State<AppState>, Path(name): Path<String>) -> Res {
+    st.engine.delete_device(&name, "web").await.map_err(bad_request)?;
+    ok(json!({"deleted": name}))
+}
+
+async fn device_settings(State(st): State<AppState>, Path(name): Path<String>) -> Res {
+    let settings = st.engine.device_settings(&name)?;
+    ok(json!({"settings": settings, "editable": st.engine.is_app_device(&name)}))
+}
+
+#[derive(Deserialize)]
+struct TestQ {
+    existing: Option<String>,
+}
+
+async fn test_device(State(st): State<AppState>, Query(q): Query<TestQ>, Json(v): Json<Value>) -> Res {
+    match st.engine.test_device(v, q.existing.as_deref()).await {
+        Ok(s) => ok(json!({
+            "ok": true,
+            "sources": s.sources,
+            "hostname": s.facts.hostname,
+            "model": s.facts.model,
+            "version": s.facts.os_version,
+            "interfaces": s.interfaces.len(),
+            "neighbors": s.neighbors.len(),
+            "managed": s.managed.len(),
+            "clients": s.clients.len(),
+            "warnings": s.warnings,
+        })),
+        Err(e) => ok(json!({"ok": false, "error": format!("{e:#}")})),
+    }
+}
+
+fn bad_request(e: anyhow::Error) -> ApiError {
+    ApiError(StatusCode::BAD_REQUEST, format!("{e:#}"))
 }
 
 async fn poll(State(st): State<AppState>, Path(name): Path<String>) -> Res {
@@ -262,7 +312,7 @@ async fn backup_now(State(st): State<AppState>, Path(name): Path<String>) -> Res
 async fn backup_all(State(st): State<AppState>) -> Res {
     let mut results = BTreeMap::new();
     let mut tasks = Vec::new();
-    for name in st.engine.nodes.keys().cloned() {
+    for name in st.engine.names() {
         let e = st.engine.clone();
         tasks.push((name.clone(), tokio::spawn(async move { e.backup(&name, "manual").await })));
     }
@@ -348,7 +398,7 @@ async fn topology(State(st): State<AppState>) -> Res {
     // Aliases so neighbour names (sysName, hostname, IP) resolve to inventory names.
     let mut alias: HashMap<String, String> = HashMap::new();
     let mut snaps = BTreeMap::new();
-    for (name, node) in &st.engine.nodes {
+    for (name, node) in &st.engine.all_nodes() {
         alias.insert(name.to_lowercase(), name.clone());
         alias.insert(node.cfg.host.to_lowercase(), name.clone());
         if let Some(s) = st.engine.store.state(name)? {
@@ -373,7 +423,7 @@ async fn topology(State(st): State<AppState>) -> Res {
             .unwrap_or_else(|| n.to_string())
     };
     let mut nodes: BTreeMap<String, Value> = BTreeMap::new();
-    for (name, node) in &st.engine.nodes {
+    for (name, node) in &st.engine.all_nodes() {
         let status = snaps.get(name).map(|(ok, _)| if *ok { "up" } else { "down" }).unwrap_or("pending");
         nodes.insert(name.clone(), json!({"id": name, "kind": node.cfg.kind, "status": status, "managed": false}));
     }

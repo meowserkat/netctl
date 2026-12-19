@@ -1,6 +1,8 @@
 //! netctl: multi-vendor network controller and monitor.
 
 mod config;
+mod crypto;
+mod secrets;
 mod drivers;
 mod engine;
 mod model;
@@ -38,6 +40,8 @@ enum Cmd {
     Backups { device: Option<String> },
     /// Write a stored backup to stdout.
     ShowBackup { id: i64 },
+    /// Encrypt a secret read from stdin, for pasting into netctl.toml as { enc = "..." }.
+    Encrypt,
     /// Run an action, given as JSON, e.g. '{"type":"set_interface_admin","interface":"Gi1/0/5","up":false}'.
     Exec { device: String, action: String },
 }
@@ -49,6 +53,17 @@ async fn main() -> Result<()> {
         .init();
     let cli = Cli::parse();
     let cfg = config::Config::load(&cli.config)?;
+    if let Cmd::Encrypt = cli.cmd {
+        crypto::init(&cfg.server.data_dir)?;
+        let mut s = String::new();
+        std::io::stdin().read_line(&mut s)?;
+        let s = s.trim_end_matches(['\r', '\n']);
+        if s.is_empty() {
+            bail!("nothing on stdin");
+        }
+        println!("{{ enc = \"{}\" }}", crypto::encrypt(s)?);
+        return Ok(());
+    }
     let engine = engine::Engine::new(cfg)?;
 
     match cli.cmd {
@@ -69,14 +84,14 @@ async fn main() -> Result<()> {
                 "netctl {} listening on http://{} ({} devices)",
                 env!("CARGO_PKG_VERSION"),
                 engine.cfg.server.listen,
-                engine.nodes.len()
+                engine.names().len()
             );
             axum::serve(listener, app).with_graceful_shutdown(async { let _ = tokio::signal::ctrl_c().await; }).await?;
         }
         Cmd::Check { device } => {
             let names: Vec<String> = match device {
                 Some(d) => vec![engine.node(&d)?.cfg.name.clone()],
-                None => engine.nodes.keys().cloned().collect(),
+                None => engine.names(),
             };
             for n in names {
                 let node = engine.node(&n)?;
@@ -106,7 +121,7 @@ async fn main() -> Result<()> {
         Cmd::Backup { device } => {
             let names: Vec<String> = match device {
                 Some(d) => vec![d],
-                None => engine.nodes.keys().cloned().collect(),
+                None => engine.names(),
             };
             for n in names {
                 match engine.backup(&n, "cli").await {
@@ -126,6 +141,7 @@ async fn main() -> Result<()> {
             Some((_, c)) => print!("{c}"),
             None => bail!("no backup #{id}"),
         },
+        Cmd::Encrypt => unreachable!(),
         Cmd::Exec { device, action } => {
             let a: model::Action = serde_json::from_str(&action).context("parsing action JSON")?;
             let r = engine.execute(&device, &a, "cli").await?;

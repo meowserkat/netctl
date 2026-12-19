@@ -207,3 +207,10 @@ dialog .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top
 .sev.critical::before { background: var(--critical); }
 .sev.info::before { background: var(--series-1); }
 .empty-note { color: var(--text-secondary); padding: 10px 0; }
+
+.form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 4px 20px; }
+.form-grid input[type=text], .form-grid input[type=password], .form-grid input[type=number], .form-grid select { width: 100%; }
+.fld[hidden], .card[hidden] { display: none; }
+.small { font-size: 12px; margin-top: 3px; }
+.fld.check { padding-top: 26px; }
+label.inline { display: flex; align-items: center; gap: 8px; color: var(--text-primary); font-size: 14px; margin: 0; }

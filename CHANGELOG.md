@@ -6,6 +6,25 @@ and **Known limitations** so nothing is undocumented.
 
 ---
 
+## 0.0.2 — 2026-12-19
+
+### Added
+- **Add, edit and delete devices in the dashboard** ("Add device" on the overview, "Edit…" and "Delete…" on a device page). The form adapts to the device type and covers SSH (username, password, enable password, port, legacy algorithms), SNMP v1/v2c/v3 (communities, v3 user, auth and privacy protocols and passwords), vendor API credentials (FortiGate token, OPNsense key/secret, Aruba Instant login, Cisco RESTCONF, Omada Open API app) and an optional per-device backup schedule.
+- **Test connection** button: polls the device with the entered settings before saving and shows what it found or the error.
+- **Encrypted credentials:** passwords, communities and API keys entered in the dashboard are encrypted with AES-256-GCM before being written to `data/devices.toml` (file mode 0600). The key is `data/master.key`, created on first start, or is derived from `NETCTL_MASTER_PASSWORD` with Argon2id so it never touches the disk.
+- Encrypted secrets also work in `netctl.toml` as `{ enc = "v1:..." }`; `netctl encrypt` reads a secret from stdin and prints the line to paste.
+- Edit forms never receive stored secrets back: they show "Saved (encrypted). Leave blank to keep." and a blank field keeps the stored value.
+- Device add, edit and delete are recorded in the audit log.
+
+### Changed
+- `netctl.toml` is now optional: without it netctl starts with default settings and you add devices in the dashboard.
+- Devices defined in `netctl.toml` are shown read-only in the dashboard; devices added in the dashboard live in `data/devices.toml`. A name used in both is refused at start-up.
+- A device whose credentials can't be read (for example a missing environment variable) now shows as down with the reason instead of stopping netctl.
+
+### Known limitations
+- Switching between `master.key` and `NETCTL_MASTER_PASSWORD`, or changing the password, makes existing encrypted secrets unreadable; re-enter them (there is no re-key command yet). Back up `master.key` together with the data folder.
+- Devices can't be renamed; delete and re-add instead (history and backups stay under the old name).
+
 ## 0.0.1 — 2026-12-19
 
 First release.

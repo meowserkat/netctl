@@ -43,14 +43,25 @@ Port traffic graph and topology map:
 
 ```sh
 cargo build --release
-cp netctl.example.toml netctl.toml      # edit devices and credentials
 export NETCTL_TOKEN="$(openssl rand -hex 24)"
-export SNMP_COMMUNITY=... FGT_TOKEN=...  # whatever your netctl.toml refers to
-./target/release/netctl check           # poll every device once and print what worked
-./target/release/netctl serve           # dashboard on the `listen` address
+./target/release/netctl serve           # dashboard on http://127.0.0.1:8080
 ```
 
-Open the dashboard and sign in with the value of `NETCTL_TOKEN`.
+Open the dashboard, sign in with the value of `NETCTL_TOKEN`, and use **Add device**. Enter the
+SSH, SNMP and API credentials there and press **Test connection** before saving.
+
+To change the listen address, polling interval or backup policy, copy `netctl.example.toml` to
+`netctl.toml` and edit the `[server]` section. You can also define devices there instead of in
+the dashboard (handy for automation); those show read-only in the dashboard.
+
+## Credentials and encryption
+
+![Edit device](docs/edit-device.png)
+
+- Credentials entered in the dashboard are encrypted (AES-256-GCM) before they are written to `data/devices.toml`, which is created with owner-only permissions. The dashboard never sends a stored secret back to the browser; leaving a field blank keeps the saved value.
+- The key is `data/master.key` (32 random bytes, created on first start). Back it up together with the data folder; without it the saved credentials can't be read.
+- Or set `NETCTL_MASTER_PASSWORD`: the key is then derived from the password with Argon2id and never stored. Use the same password on every start. Switching between the two modes means re-entering the credentials.
+- In `netctl.toml`, a secret can be `{ env = "VAR" }`, `{ file = "/path" }` or `{ enc = "v1:..." }`. Get the encrypted form with `echo 'my-secret' | netctl encrypt`.
 
 Build on Windows the same way (`cargo build --release`), giving `netctl.exe`.
 
@@ -62,6 +73,7 @@ netctl check [device]                poll once and print a summary
 netctl backup [device]               take a backup now (all devices if none given)
 netctl backups [device]              list stored backups
 netctl show-backup <id>              print a stored backup
+netctl encrypt                       encrypt a secret from stdin for netctl.toml
 netctl exec <device> '<json>'        run an action, for example:
     '{"type":"set_interface_admin","interface":"Gi1/0/5","up":false}'
     '{"type":"set_access_vlan","interface":"Gi1/0/5","vlan":30}'
@@ -103,7 +115,7 @@ Download a backup from the device's Backups tab (or the Backups page), or `netct
 
 - The HTTP API requires the bearer token from `api_token_env` (refuses to start without it unless `allow_no_auth = true`).
 - SSH host keys are pinned on first connect in `data_dir/known_hosts.json`; a changed key is refused until you delete that entry.
-- Device credentials come only from environment variables or files.
+- Device credentials are stored encrypted, or read from environment variables or files; never in plain text unless you write `{ value = ... }` yourself.
 - netctl serves plain HTTP; use a reverse proxy (Caddy, nginx) for TLS if it is reachable from other machines.
 
 ## Layout
@@ -111,6 +123,8 @@ Download a backup from the device's Backups tab (or the Backups page), or `netct
 ```
 src/main.rs            CLI
 src/config.rs          inventory and policy
+src/crypto.rs          AES-256-GCM secret encryption, master key
+src/secrets.rs         sealing and masking secrets for the dashboard
 src/engine.rs          poller, backup scheduler, audit
 src/store.rs           SQLite storage, rates, retention
 src/snmp.rs            SNMP collector
