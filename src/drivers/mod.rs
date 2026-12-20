@@ -187,6 +187,17 @@ pub struct CliOps {
 }
 
 impl CliOps {
+    /// Log in and report where we landed (for "Test connection").
+    pub async fn login_check(&self) -> Result<String> {
+        if self.dialect == Dialect::Shell {
+            self.target.exec("echo ok").await?;
+            return Ok("logged in, commands run".into());
+        }
+        let cli = self.target.cli(self.dialect).await?;
+        let p = cli.prompt();
+        Ok(if p.ends_with('#') { format!("logged in, privileged prompt {p}") } else { format!("logged in, prompt {p}") })
+    }
+
     pub async fn run(&self, cmds: &[String]) -> Result<String> {
         if self.dialect == Dialect::Shell {
             return self.target.exec(&cmds.join("\n")).await;

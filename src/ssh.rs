@@ -7,6 +7,7 @@
 use crate::config::SshConfig;
 use anyhow::{Context, Result, anyhow, bail};
 use regex::Regex;
+use russh::MethodKind;
 use russh::client::{self, AuthResult, KeyboardInteractiveAuthResponse};
 use russh::keys::{HashAlg, PrivateKeyWithHashAlg};
 use russh::{ChannelMsg, Preferred};
@@ -239,33 +240,65 @@ impl SshTarget {
             .with_context(|| format!("SSH connect to {}", self.host))?;
 
         let user = self.cfg.username.clone();
+        // Ask which methods the server takes, so the error can say what to fix.
+        let mut offered: Vec<MethodKind> = match h.authenticate_none(&user).await? {
+            AuthResult::Success => return Ok(h),
+            AuthResult::Failure { remaining_methods, .. } => remaining_methods.to_vec(),
+        };
+        let allows = |m: MethodKind, offered: &[MethodKind]| offered.is_empty() || offered.contains(&m);
+        let mut tried: Vec<&str> = Vec::new();
         if let Some(kf) = &self.cfg.key_file {
             let key = russh::keys::load_secret_key(kf, None).with_context(|| format!("loading {}", kf.display()))?;
             let hash = h.best_supported_rsa_hash().await?.flatten();
-            let r = h.authenticate_publickey(&user, PrivateKeyWithHashAlg::new(Arc::new(key), hash)).await?;
-            if r.success() {
-                return Ok(h);
+            tried.push("public key");
+            match h.authenticate_publickey(&user, PrivateKeyWithHashAlg::new(Arc::new(key), hash)).await? {
+                AuthResult::Success => return Ok(h),
+                AuthResult::Failure { remaining_methods, .. } => offered = remaining_methods.to_vec(),
             }
         }
         let password = self.cfg.password.as_ref().map(|s| s.resolve()).transpose()?;
-        if let Some(pw) = password {
-            if let AuthResult::Success = h.authenticate_password(&user, &pw).await? {
-                return Ok(h);
+        if let Some(pw) = &password {
+            if allows(MethodKind::Password, &offered) {
+                tried.push("password");
+                match h.authenticate_password(&user, pw).await? {
+                    AuthResult::Success => return Ok(h),
+                    AuthResult::Failure { remaining_methods, .. } => offered = remaining_methods.to_vec(),
+                }
             }
             // Many network OSes only offer keyboard-interactive.
-            let mut resp = h.authenticate_keyboard_interactive_start(&user, None).await?;
-            for _ in 0..4 {
-                match resp {
-                    KeyboardInteractiveAuthResponse::Success => return Ok(h),
-                    KeyboardInteractiveAuthResponse::Failure { .. } => break,
-                    KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
-                        let answers = prompts.iter().map(|_| pw.clone()).collect();
-                        resp = h.authenticate_keyboard_interactive_respond(answers).await?;
+            if allows(MethodKind::KeyboardInteractive, &offered) {
+                tried.push("keyboard-interactive");
+                let mut resp = h.authenticate_keyboard_interactive_start(&user, None).await?;
+                for _ in 0..4 {
+                    match resp {
+                        KeyboardInteractiveAuthResponse::Success => return Ok(h),
+                        KeyboardInteractiveAuthResponse::Failure { .. } => break,
+                        KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
+                            // Answer a username prompt (some AAA setups ask again) with the
+                            // username, everything else with the password.
+                            let answers = prompts
+                                .iter()
+                                .map(|p| if kbd_wants_user(&p.prompt) { user.clone() } else { pw.clone() })
+                                .collect();
+                            resp = h.authenticate_keyboard_interactive_respond(answers).await?;
+                        }
                     }
                 }
             }
         }
-        bail!("SSH authentication failed for {}@{}", self.cfg.username, self.host)
+        let names = |v: &[MethodKind]| v.iter().map(|m| method_name(*m)).collect::<Vec<_>>().join(", ");
+        let hint = if password.is_none() && self.cfg.key_file.is_none() {
+            " (no password or key is set)".to_string()
+        } else if tried.is_empty() {
+            format!(" (the server only accepts: {}; set a matching credential)", names(&offered))
+        } else {
+            format!(
+                " (tried {}; the server accepts {}). Check the username and password, and that the account may log in over SSH",
+                tried.join(" and "),
+                if offered.is_empty() { "nothing more".into() } else { names(&offered) }
+            )
+        };
+        bail!("SSH authentication failed for {}@{}{hint}", self.cfg.username, self.host)
     }
 
     /// Run one command in an exec channel (no PTY). Good for shells and FortiOS.
@@ -302,22 +335,59 @@ impl SshTarget {
         ch.request_shell(false).await?;
         let mut cli = Cli { _handle: h, ch, buf: String::new(), timeout: self.timeout() };
         cli.read_until_prompt().await.context("waiting for initial prompt")?;
+        // Login banners can contain lines that look like prompts. Let the banner finish,
+        // then ask for a fresh prompt so the privilege check below sees the real one.
+        cli.settle().await;
+        cli.write("\n").await?;
+        cli.read_until_prompt().await.context("waiting for prompt after login")?;
+        // A user at privilege 15 lands on "#" and needs no enable.
         if dialect.needs_enable() && cli.last_prompt().ends_with('>') {
             cli.write("enable\n").await?;
             let enable_pw = self.cfg.enable_password.as_ref().map(|s| s.resolve()).transpose()?;
-            let out = cli.read_until(&[&PASSWORD_RE, &PROMPT_RE]).await?;
-            if PASSWORD_RE.is_match(&out) {
-                cli.write(&format!("{}\n", enable_pw.unwrap_or_default())).await?;
+            let out = match cli.read_until(&[&PASSWORD_RE, &PROMPT_RE]).await {
+                Ok(o) => o,
+                // Some devices print nothing after a no-op enable; poke for a prompt.
+                Err(_) => {
+                    cli.write("\n").await?;
+                    cli.read_until(&[&PASSWORD_RE, &PROMPT_RE]).await.context("no prompt after \"enable\"")?
+                }
+            };
+            if PASSWORD_RE.is_match(last_line(&out)) {
+                let Some(pw) = enable_pw else {
+                    cli.write("\x03\n").await?;
+                    bail!("the device asks for an enable password; set one in the device's SSH settings, or give the user privilege 15");
+                };
+                cli.write(&format!("{pw}\n")).await?;
                 cli.read_until_prompt().await?;
             }
             if cli.last_prompt().ends_with('>') {
-                bail!("could not enter enable mode (set ssh.enable_password)");
+                bail!("could not enter enable mode (wrong enable password, or the user may not run \"enable\")");
             }
         }
         for cmd in dialect.setup() {
             let _ = cli.send(cmd).await;
         }
         Ok(cli)
+    }
+}
+
+fn last_line(s: &str) -> &str {
+    s.rsplit('\n').next().unwrap_or("")
+}
+
+fn kbd_wants_user(prompt: &str) -> bool {
+    let p = prompt.to_lowercase();
+    (p.contains("user") || p.contains("login")) && !p.contains("pass")
+}
+
+fn method_name(m: MethodKind) -> &'static str {
+    match m {
+        MethodKind::None => "none",
+        MethodKind::Password => "password",
+        MethodKind::PublicKey => "public key",
+        MethodKind::HostBased => "host-based",
+        MethodKind::KeyboardInteractive => "keyboard-interactive",
+        _ => "other",
     }
 }
 
@@ -350,6 +420,20 @@ pub struct Cli {
 impl Cli {
     async fn write(&mut self, s: &str) -> Result<()> {
         self.ch.data_bytes(s.as_bytes().to_vec()).await.map_err(|e| anyhow!("ssh write: {e:?}"))
+    }
+
+    /// Read and discard output until the session has been quiet for half a second.
+    async fn settle(&mut self) {
+        while let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(500), self.ch.wait()).await {
+            if matches!(msg, ChannelMsg::Close | ChannelMsg::Eof) {
+                break;
+            }
+        }
+    }
+
+    /// The prompt the device is sitting at (last line of the last read).
+    pub fn prompt(&self) -> String {
+        self.last_prompt()
     }
 
     fn last_prompt(&self) -> String {
@@ -389,7 +473,8 @@ impl Cli {
                 self.write(ans).await?;
                 continue;
             }
-            if pats.iter().any(|re| re.is_match(&t)) {
+            // Only the line the cursor is on can be a prompt; earlier lines are output.
+            if pats.iter().any(|re| re.is_match(last_line(&t))) {
                 return Ok(self.buf.clone());
             }
         }

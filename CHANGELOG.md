@@ -6,6 +6,17 @@ and **Known limitations** so nothing is undocumented.
 
 ---
 
+## 0.0.4 — 2026-12-20
+
+### Fixed
+- **Cisco backups and commands failed for users at privilege 15** with "timed out waiting for prompt; last output: \"enable\"". netctl could mistake a login-banner line for the prompt and send `enable` when it wasn't needed. It now waits for the banner to finish, asks for a fresh prompt, and only treats the line the cursor is on as a prompt. Users who land on `#` skip `enable`. If `enable` prints nothing, netctl asks for the prompt again instead of timing out.
+- A device that asks for an enable password when none is set now says so, rather than sending an empty password.
+
+### Changed
+- **Test connection reports SSH separately.** It now logs in over SSH on its own and shows "SSH: logged in, privileged prompt Switch#" or the exact failure, even when SNMP or the API supplied the poll data.
+- **Clearer SSH login errors.** netctl asks the server which login methods it accepts. The error names what was tried and what the server accepts, e.g. "tried password; the server accepts public key, keyboard-interactive". It also says when no password or key is set.
+- Keyboard-interactive login answers a "Username:" prompt with the username (some AAA setups ask again) and other prompts with the password.
+
 ## 0.0.3 — 2026-12-19
 
 LibreNMS-style device detail and dashboards.

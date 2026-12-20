@@ -261,8 +261,17 @@ struct TestQ {
 }
 
 async fn test_device(State(st): State<AppState>, Query(q): Query<TestQ>, Json(v): Json<Value>) -> Res {
-    match st.engine.test_device(v, q.existing.as_deref()).await {
+    let (poll, ssh) = match st.engine.test_device(v, q.existing.as_deref()).await {
+        Ok(r) => r,
+        Err(e) => return ok(json!({"ok": false, "error": format!("{e:#}")})),
+    };
+    let ssh = ssh.map(|r| match r {
+        Ok(m) => json!({"ok": true, "detail": m}),
+        Err(e) => json!({"ok": false, "detail": format!("{e:#}")}),
+    });
+    match poll {
         Ok(s) => ok(json!({
+            "ssh": ssh,
             "ok": true,
             "sources": s.sources,
             "hostname": s.facts.hostname,
@@ -274,7 +283,7 @@ async fn test_device(State(st): State<AppState>, Query(q): Query<TestQ>, Json(v)
             "clients": s.clients.len(),
             "warnings": s.warnings,
         })),
-        Err(e) => ok(json!({"ok": false, "error": format!("{e:#}")})),
+        Err(e) => ok(json!({"ok": false, "error": format!("{e:#}"), "ssh": ssh})),
     }
 }
 

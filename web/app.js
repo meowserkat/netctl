@@ -1214,11 +1214,14 @@ async function viewDeviceForm(name) {
     result.replaceChildren(h("p", { class: "muted" }, "Contacting the device…"));
     try {
       const r = await post("/devices/test" + (name ? "?existing=" + encodeURIComponent(name) : ""), collect());
+      const sshLine = r.ssh ? h("p", { class: "sev " + (r.ssh.ok ? "ok" : "critical") }, `SSH: ${r.ssh.ok ? "" : "failed: "}${r.ssh.detail}`)
+        : h("p", { class: "muted" }, "SSH: not configured.");
       result.replaceChildren(r.ok
-        ? h("div", {}, h("p", { class: "sev ok" }, `Connected via ${r.sources.join(" + ") || "?"}: ${r.hostname || "?"}${r.model ? " · " + r.model : ""}${r.version ? " · " + r.version : ""}`),
+        ? h("div", {}, h("p", { class: "sev ok" }, `Polled via ${r.sources.join(" + ") || "?"}: ${r.hostname || "?"}${r.model ? " · " + r.model : ""}${r.version ? " · " + r.version : ""}`),
+          sshLine,
           h("p", { class: "muted" }, `${r.interfaces} interfaces, ${r.neighbors} neighbours, ${r.managed} managed devices, ${r.clients} clients.`),
           ...r.warnings.map((w) => h("p", { class: "sev warning" }, w)))
-        : h("p", { class: "sev critical" }, r.error));
+        : h("div", {}, h("p", { class: "sev critical" }, r.error), r.ssh ? sshLine : null));
     } catch (e) { result.replaceChildren(h("p", { class: "sev critical" }, e.message)); }
     testBtn.disabled = false; testBtn.textContent = "Test connection";
   } }, "Test connection");

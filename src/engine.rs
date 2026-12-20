@@ -170,11 +170,19 @@ impl Engine {
     }
 
     /// Try the settings without saving them. `existing` lets blank secrets reuse stored ones.
-    pub async fn test_device(&self, input: Value, existing: Option<&str>) -> Result<crate::model::Snapshot> {
+    /// Poll with the given settings and, separately, try the SSH login, so the result
+    /// says whether SSH works even when SNMP or the API supplied the data.
+    pub async fn test_device(&self, input: Value, existing: Option<&str>) -> Result<(Result<crate::model::Snapshot>, Option<Result<String>>)> {
         let old = existing.filter(|n| self.is_app_device(n)).and_then(|n| self.node(n).ok());
         let d = self.prepare_device(input, old.as_ref().map(|n| &n.cfg))?;
         let node = Node::new(d)?;
-        node.poll().await
+        let ssh = async {
+            match &node.cli {
+                Some(c) => Some(tokio::time::timeout(Duration::from_secs(60), c.login_check()).await.unwrap_or_else(|_| Err(anyhow::anyhow!("SSH login timed out")))),
+                None => None,
+            }
+        };
+        Ok(tokio::join!(node.poll(), ssh))
     }
 
     /// Stored settings with secrets masked, for the edit form.
