@@ -131,6 +131,12 @@ impl Driver for Cisco {
             None => bail!("no monitoring method configured"),
         }
     }
+    async fn collect_fallback(&self) -> Result<Snapshot> {
+        match &self.cli {
+            Some(cli) => self.collect_cli(cli).await,
+            None => super::unsupported(),
+        }
+    }
 
     async fn execute(&self, action: &Action) -> Result<ActionResult> {
         match (action, &self.restconf) {

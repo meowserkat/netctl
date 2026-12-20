@@ -389,6 +389,8 @@ impl SnmpClient {
         let mut mempools = Vec::new();
         let mut storage = Vec::new();
         let ent_names = self.column(ENT_NAME).await;
+        // Memory reported only as a percentage (no byte counts).
+        let mut pct_mem: Option<f64> = None;
         match enterprise {
             Some(9) => {
                 let cpu = self.column(CISCO_CPU_5MIN).await;
@@ -445,6 +447,20 @@ impl SnmpClient {
                     facts.os_version = Some(v);
                 }
             }
+            Some(11863) => {
+                // TP-Link JetStream/Omada switches: TPLINK-SYSMONITOR-MIB (per stack unit).
+                let cpu = self.column(TP_CPU_1MIN).await;
+                for (idx, v) in &cpu {
+                    if let Some(l) = v.as_u64() {
+                        processors.push(Processor { name: if cpu.len() == 1 { "CPU".into() } else { format!("Unit {idx} CPU") }, load_pct: l as f64 });
+                    }
+                }
+                let mem = self.column(TP_MEM_UTIL).await;
+                let vals: Vec<f64> = mem.values().filter_map(|v| v.as_u64()).map(|v| v as f64).collect();
+                if !vals.is_empty() {
+                    pct_mem = Some(vals.iter().sum::<f64>() / vals.len() as f64);
+                }
+            }
             _ => {}
         }
         if processors.is_empty() {
@@ -476,6 +492,10 @@ impl SnmpClient {
             // The first pool is the main one on most platforms (Processor / Physical memory).
             let main = &mempools[0];
             facts.mem_pct = Some(if main.total > 0 { main.used as f64 * 100.0 / main.total as f64 } else { mu as f64 * 100.0 / mt as f64 });
+        }
+
+        if facts.mem_pct.is_none() {
+            facts.mem_pct = pct_mem;
         }
 
         if facts.serial.is_none() || facts.model.is_none() {
@@ -975,6 +995,8 @@ const IF_HIGH_SPEED: &str = "1.3.6.1.2.1.31.1.1.1.15";
 const IF_ALIAS: &str = "1.3.6.1.2.1.31.1.1.1.18";
 const DOT1Q_PVID: &str = "1.3.6.1.2.1.17.7.1.4.5.1.1";
 const HR_SYSTEM_UPTIME: &str = "1.3.6.1.2.1.25.1.1.0";
+const TP_CPU_1MIN: &str = "1.3.6.1.4.1.11863.6.4.1.1.1.1.3";
+const TP_MEM_UTIL: &str = "1.3.6.1.4.1.11863.6.4.1.2.1.1.2";
 const HR_PROC_LOAD: &str = "1.3.6.1.2.1.25.3.3.1.2";
 const HR_STORAGE_TYPE: &str = "1.3.6.1.2.1.25.2.3.1.2";
 const HR_STORAGE_SIZE: &str = "1.3.6.1.2.1.25.2.3.1.5";

@@ -6,6 +6,25 @@ and **Known limitations** so nothing is undocumented.
 
 ---
 
+## 0.0.6 — 2026-12-20
+
+### Added
+- **TP-Link switch CPU and memory.** Read from the TP-Link SNMP MIB (`1.3.6.1.4.1.11863`, 1-minute CPU and memory utilisation). When SNMP doesn't answer, netctl reads `show cpu-utilization` and `show memory-utilization` over SSH instead, so the status page fills in either way.
+- **SNMP→SSH fallback** for Cisco and TP-Link switches: if SNMP times out but SSH works, facts, CPU and memory come from the CLI and the device stays up with a warning.
+- **Colour-coded command output**, in a MobaXterm-like palette on a dark terminal background: interface names magenta, IP addresses purple, up/connected green, down/disabled red, unassigned yellow, manual/unset/static blue, MAC addresses teal, error lines (`% …`) bold red, `interface …` lines bold magenta, and `!` separators green. Used in the console, the device log buffer, config backups and the audit log.
+- **Device Syslog tab**: reads the device's own log buffer over SSH (`show logging` on Cisco, `show logging buffer` on TP-Link, `show log system` on Aruba, `execute log display` on FortiGate, `/var/log` or `journalctl` on Linux-based gear), and lists the syslog messages netctl received from that device. The Logs tab now holds netctl's events for the device.
+- **Console quick commands** per device type, and a hint when the device rejects a command (for example, `show interface brief` on IOS suggests `show ip interface brief`).
+- **Movable dashboard and device page.** Drag the ⠿ handle (or focus it and use the arrow keys) to reorder the dashboard tiles, the dashboard widgets and the boxes on a device's overview. The order is kept in the browser. "Reset layout" restores the default.
+- **Column chooser** on both port tables. Packets, error totals, MAC and PoE start hidden. The choice is remembered.
+
+### Fixed
+- When a device rejected a console command, netctl showed only "command failed". It now shows the device's own reply (the `^` marker and the error line) and marks the result as rejected.
+- The console trims stray spaces around a command before sending it.
+
+### Known limitations
+- Layouts and column choices are stored per browser, not per user on the server.
+- The command highlighter works on patterns, so an unusual word can be coloured by mistake. It never changes the text.
+
 ## 0.0.5 — 2026-12-20
 
 ### Added

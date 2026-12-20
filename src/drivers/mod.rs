@@ -34,6 +34,10 @@ pub trait Driver: Send + Sync {
     /// Collect a snapshot from the vendor API/CLI. May be empty when SNMP covers it.
     async fn collect(&self) -> Result<Snapshot>;
     async fn execute(&self, action: &Action) -> Result<ActionResult>;
+    /// Collect over the CLI when SNMP is configured but not answering.
+    async fn collect_fallback(&self) -> Result<Snapshot> {
+        unsupported()
+    }
 }
 
 pub struct Node {
@@ -107,6 +111,14 @@ impl Node {
         let d = d.unwrap_or_else(|_| Err(anyhow::anyhow!("driver poll timed out")));
         let s = s.map(|r| r.unwrap_or_else(|_| Err(anyhow::anyhow!("SNMP poll timed out"))));
         let snmp_ok = matches!(s, Some(Ok(_)));
+        // SNMP is set up but silent and the driver left monitoring to it: use the CLI instead.
+        let d = match (&d, &s) {
+            (Ok(a), Some(Err(_))) if a.sources.is_empty() => match tokio::time::timeout(budget, self.driver.collect_fallback()).await {
+                Ok(Ok(f)) => Ok(f),
+                _ => d,
+            },
+            _ => d,
+        };
         let mut snap = self.combine(d, s)?;
         if snmp_ok {
             let (inv, vlans) = self.discovery().await;
@@ -187,6 +199,27 @@ pub struct CliOps {
 }
 
 impl CliOps {
+    /// The device's own log buffer (show logging and equivalents).
+    pub async fn device_log(&self) -> Result<String> {
+        match self.dialect {
+            Dialect::Shell => {
+                self.target
+                    .exec("tail -n 300 /var/log/system/latest.log 2>/dev/null || tail -n 300 /var/log/system.log 2>/dev/null || journalctl -n 300 --no-pager 2>/dev/null || tail -n 300 /var/log/messages")
+                    .await
+            }
+            Dialect::FortiOs => {
+                let mut c = self.target.cli(self.dialect).await?;
+                let _ = c.send_raw("execute log filter category event").await;
+                let _ = c.send_raw("execute log filter view-lines 200").await;
+                c.send_raw("execute log display").await
+            }
+            d => {
+                let mut c = self.target.cli(d).await?;
+                c.send_raw(d.log_command()).await
+            }
+        }
+    }
+
     /// Log in and report where we landed (for "Test connection").
     pub async fn login_check(&self) -> Result<String> {
         if self.dialect == Dialect::Shell {
@@ -223,7 +256,16 @@ impl CliOps {
                 self.run(&cfg(d.interface_description(interface, description)?)).await?
             }
             Action::SetAccessVlan { interface, vlan } => self.run(&cfg(d.access_vlan(interface, *vlan)?)).await?,
-            Action::RunCommand { command } => self.show(command).await?,
+            Action::RunCommand { command } => {
+                // Show what the device said even when it rejects the command.
+                let out = if self.dialect == Dialect::Shell {
+                    self.target.exec(command).await?
+                } else {
+                    self.target.cli(self.dialect).await?.send_raw(command).await?
+                };
+                let ok = !crate::ssh::looks_like_error(&out);
+                return Ok(ActionResult { ok, output: out, config: None });
+            }
             Action::PushConfig { lines, save } => self.run(&d.config_block(lines, *save)).await?,
             Action::BackupConfig => {
                 let raw = self.show(d.running_config()).await?;

@@ -62,6 +62,7 @@ pub fn router(state: AppState) -> Router {
         .route("/devices/{name}/availability", get(availability))
         .route("/devices/{name}/sensor", get(sensor_series))
         .route("/devices/{name}/sparks", get(sparks))
+        .route("/devices/{name}/devicelog", get(device_log))
         .route("/ports", get(all_ports))
         .route("/alerts", get(alerts))
         .route("/syslog", get(syslog))
@@ -467,6 +468,19 @@ struct SyslogQ {
 async fn syslog(State(st): State<AppState>, Query(q): Query<SyslogQ>) -> Res {
     let rows = st.engine.store.syslog(q.device.as_deref(), q.level.unwrap_or(7).min(7), q.q.as_deref(), q.limit.unwrap_or(200).clamp(1, 5000))?;
     ok(json!({ "enabled": st.engine.cfg.server.syslog_listen.is_some(), "listen": st.engine.cfg.server.syslog_listen, "messages": rows }))
+}
+
+/// Read the device's own log buffer over SSH (on demand, not polled).
+async fn device_log(State(st): State<AppState>, Path(name): Path<String>) -> Res {
+    let node = st.engine.node(&name)?;
+    let Some(cli) = &node.cli else {
+        return ok(json!({"ok": false, "error": "SSH is not set up for this device, so its log buffer can't be read."}));
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(90), cli.device_log()).await {
+        Ok(Ok(text)) => ok(json!({"ok": true, "command": cli.dialect.log_command(), "text": text})),
+        Ok(Err(e)) => ok(json!({"ok": false, "error": format!("{e:#}")})),
+        Err(_) => ok(json!({"ok": false, "error": "timed out reading the log"})),
+    }
 }
 
 async fn alerts(State(st): State<AppState>) -> Res {

@@ -138,16 +138,120 @@ function modal(title, fields, submitLabel = "OK", danger = false) {
 }
 const confirmBox = (title, text, label = "Continue") => modal(title, [{ text }], label, true);
 
-function showOutput(title, text) {
+function showOutput(title, text, { cli = false } = {}) {
   const dlg = $("#modal"), form = $("#modal-form");
   dlg.style.width = "min(1000px, 95vw)";
   form.replaceChildren(
     h("h2", {}, title),
-    h("pre", { class: "output" }, text || "(no output)"),
+    cli ? cliPre(text) : h("pre", { class: "output" }, text || "(no output)"),
     h("div", { class: "actions" }, h("button", { type: "submit", class: "primary" }, "Close"))
   );
   form.onsubmit = () => { dlg.style.width = ""; };
   dlg.showModal();
+}
+
+// ---------------------------------------------------------------- CLI highlighting
+// Colors CLI output the way terminal apps like MobaXterm do: interface names, addresses,
+// up/down states, "unassigned", config separators and "interface" lines. Builds text
+// nodes and spans only (never HTML), so device output can't inject markup.
+const HL_RULES = [
+  ["hl-err", String.raw`^%.*$`],
+  ["hl-prompt", String.raw`^[\w.\-()/:]+[#>]\s?(?=\S|$)`],
+  ["hl-sep", String.raw`^\s*!.*$|^#$`],
+  ["hl-ifline", String.raw`^interface\s+\S+.*$`],
+  ["hl-if", String.raw`\b(?:(?:Gigabit|FastEthernet|TenGigabit|TwentyFiveGig|FortyGigabit|HundredGig|TwoGigabit|FiveGigabit|AppGigabit)E(?:thernet)?|Ethernet|Port-channel|port-channel|Vlan|vlan|Loopback|Tunnel|Null|mgmt|BDI|BVI|Gi|Fa|Te|Tw|Twe|Fo|Hu|Po|Lo|Tu|Vl|Eth|eth|ens|eno|enp|igb|em|ix|vtnet|wlan|ath)\s?\d+(?:/\d+)*(?:[.:]\d+)?\b`],
+  ["hl-ip", String.raw`\b(?:\d{1,3}\.){3}\d{1,3}(?:/\d{1,2})?\b`],
+  ["hl-mac", String.raw`\b(?:[0-9a-fA-F]{4}\.[0-9a-fA-F]{4}\.[0-9a-fA-F]{4}|(?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2})\b`],
+  ["hl-down", String.raw`\b(?:administratively down|down|notconnect|notconnected|err-disabled|disabled|failed|failure|deny|denied|blocked|inactive|offline|LinkDown|shutdown)\b`],
+  ["hl-up", String.raw`\b(?:up|connected|enabled|active|online|permit|forwarding|LinkUp|FULL|established|no shutdown)\b`],
+  ["hl-warn", String.raw`\b(?:unassigned|unknown|half|monitoring|pending)\b`],
+  ["hl-kw", String.raw`\b(?:manual|unset|DHCP|dhcp|NVRAM|TFTP|static|trunk|access|routed|auto|full|a-full|a-\d+[GM]?)\b`],
+];
+const HL_RE = new RegExp(HL_RULES.map(([, re], i) => `(?<g${i}>${re})`).join("|"), "gm");
+function highlight(text) {
+  const frag = document.createDocumentFragment();
+  let last = 0;
+  for (const m of text.matchAll(HL_RE)) {
+    if (!m[0]) continue;
+    const i = HL_RULES.findIndex((_, k) => m.groups["g" + k] !== undefined);
+    if (m.index > last) frag.append(document.createTextNode(text.slice(last, m.index)));
+    const sp = document.createElement("span");
+    sp.className = HL_RULES[i][0];
+    sp.textContent = m[0];
+    frag.append(sp);
+    last = m.index + m[0].length;
+  }
+  if (last < text.length) frag.append(document.createTextNode(text.slice(last)));
+  return frag;
+}
+const cliPre = (text) => { const p = h("pre", { class: "output cli" }); p.append(highlight(text || "(no output)")); return p; };
+
+// One-click commands for the console, per device type.
+const QUICK_CMDS = {
+  cisco_ios: ["show ip interface brief", "show interfaces status", "show version", "show vlan brief", "show mac address-table", "show cdp neighbors", "show lldp neighbors", "show logging", "show running-config"],
+  tplink_switch: ["show interface status", "show system-info", "show vlan", "show mac address-table all", "show lldp neighbor-information", "show cpu-utilization", "show memory-utilization", "show logging buffer", "show running-config"],
+  fortigate: ["get system status", "get system interface physical", "get router info routing-table all", "diagnose sys top 1 1", "get system arp", "show firewall policy"],
+  aruba_instant: ["show aps", "show clients", "show version", "show ap bss-table", "show log system", "show running-config"],
+  opnsense: ["ifconfig -a", "netstat -rn", "uptime", "top -b -n 1 | head -20", "tail -n 50 /var/log/system/latest.log"],
+  tplink_ap: ["ifconfig", "uptime", "cat /proc/meminfo", "logread | tail -50"],
+  snmp: ["uptime", "ip -br addr", "ip route", "df -h"],
+};
+const CMD_HINTS = {
+  "show interface brief": "show ip interface brief", "show int brief": "show ip interface brief", "sh int br": "sh ip int br",
+  "show interface status": "show interfaces status", "show run": "show running-config", "show vlans": "show vlan brief",
+};
+function invalidHint(kind, command) {
+  const c = command.trim().toLowerCase();
+  const exact = CMD_HINTS[c];
+  if (exact && !(kind === "tplink_switch" && c === "show interface status")) return `Did you mean "${exact}"?`;
+  const list = QUICK_CMDS[kind] || [];
+  return list.length ? `The device didn't accept that command. Common ones for this device: ${list.slice(0, 4).join(", ")}. Type "?" after a word to see what the device accepts.` : "";
+}
+
+// Drag to reorder: children of `box` with data-key; the order is saved under `storeKey`.
+function sortable(box, storeKey) {
+  const saved = JSON.parse(localStorage.getItem(storeKey) || "[]");
+  const kids = [...box.children];
+  saved.forEach((k) => { const el = kids.find((c) => c.dataset.key === k); if (el) box.append(el); });
+  kids.filter((c) => !saved.includes(c.dataset.key)).forEach((c) => box.append(c));
+  let drag = null;
+  const save = () => localStorage.setItem(storeKey, JSON.stringify([...box.children].map((c) => c.dataset.key)));
+  for (const el of box.children) {
+    el.classList.add("movable");
+    const handle = h("button", { type: "button", class: "grip", title: "Drag to move (or use arrow keys)", "aria-label": "Move " + (el.dataset.title || "widget") }, "⠿");
+    handle.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowLeft" || e.key === "ArrowUp") { e.preventDefault(); if (el.previousElementSibling) { box.insertBefore(el, el.previousElementSibling); save(); handle.focus(); } }
+      if (e.key === "ArrowRight" || e.key === "ArrowDown") { e.preventDefault(); if (el.nextElementSibling) { box.insertBefore(el.nextElementSibling, el); save(); handle.focus(); } }
+    });
+    handle.addEventListener("mousedown", () => (el.draggable = true));
+    handle.addEventListener("mouseup", () => (el.draggable = false));
+    el.addEventListener("dragstart", (e) => { drag = el; el.classList.add("dragging"); e.dataTransfer.effectAllowed = "move"; e.dataTransfer.setData("text/plain", el.dataset.key); });
+    el.addEventListener("dragend", () => { el.draggable = false; el.classList.remove("dragging"); drag = null; save(); });
+    el.addEventListener("dragover", (e) => {
+      if (!drag || drag === el || drag.parentNode !== box) return;
+      e.preventDefault();
+      const r = el.getBoundingClientRect();
+      const after = r.width > r.height * 1.5 && box.classList.contains("dash") ? e.clientY > r.top + r.height / 2 : e.clientX > r.left + r.width / 2;
+      box.insertBefore(drag, after ? el.nextSibling : el);
+    });
+    el.prepend(handle);
+  }
+}
+
+// Column chooser for tables: returns the visible columns and a control to change them.
+function columnChooser(cols, storeKey, onChange, defaultHidden = []) {
+  let hidden = new Set(JSON.parse(localStorage.getItem(storeKey) || "null") || defaultHidden);
+  const menu = h("div", { class: "colmenu" });
+  const det = h("details", { class: "colchooser" }, h("summary", { class: "btn small" }, "Columns"), menu);
+  const render = () => {
+    menu.replaceChildren(...cols.filter((c) => c.label && !c.fixed).map((c) => {
+      const cb = h("input", { type: "checkbox", checked: !hidden.has(c.label) });
+      cb.addEventListener("change", () => { cb.checked ? hidden.delete(c.label) : hidden.add(c.label); localStorage.setItem(storeKey, JSON.stringify([...hidden])); onChange(); });
+      return h("label", { class: "inline" }, cb, c.label);
+    }), h("button", { type: "button", class: "small", onclick: () => { hidden = new Set(defaultHidden); localStorage.removeItem(storeKey); render(); onChange(); } }, "Reset"));
+  };
+  render();
+  return { control: det, visible: () => cols.filter((c) => !hidden.has(c.label)) };
 }
 
 // ---------------------------------------------------------------- chart
@@ -541,7 +645,7 @@ async function viewDevices(type) {
 async function viewOverview() {
   setNav("overview");
   const [sum, devs, ports, alerts, slog] = await Promise.all([api("/summary"), api("/devices"), api("/ports"), api("/alerts"), api("/syslog?limit=10")]);
-  const tile = (label, value, sub, cls) => h("div", { class: "tile" + (cls ? " " + cls : "") }, h("div", { class: "label" }, label), h("div", { class: "value" }, value), sub ? h("div", { class: "sub" }, sub) : null);
+  const tile = (key, label, value, sub, cls) => h("div", { class: "tile" + (cls ? " " + cls : ""), "data-key": key, "data-title": label }, h("div", { class: "label" }, label), h("div", { class: "value" }, value), sub ? h("div", { class: "sub" }, sub) : null);
   // availability map: one tile per device, plus one per AP/switch a controller manages
   const map = h("div", { class: "availmap" });
   for (const d of devs) {
@@ -567,32 +671,32 @@ async function viewOverview() {
     api(`/devices/${encodeURIComponent(d.name)}/sparks?hours=24`).then((sp) => cell.replaceChildren(sparkline(sp.traffic, { label: d.name, fmt: fmtBps }))).catch(() => {});
     return h("tr", {}, h("td", {}, h("a", { href: `#/device/${encodeURIComponent(d.name)}/Graphs/Traffic` }, d.name)), cell, h("td", { class: "num" }, fmtBps(d.traffic_bps)));
   }))) : h("div", { class: "empty-note" }, "No traffic measured yet."));
-  main().replaceChildren(
-    h("div", { class: "grid tiles" },
-      tile("Devices up", `${sum.up} / ${sum.devices}`, sum.down ? `${sum.down} down` : sum.pending ? `${sum.pending} not polled yet` : "all reachable"),
-      tile("Ports up", `${sum.ports_up} / ${sum.ports}`, `${sum.ports_disabled} disabled`),
-      tile("Managed APs & switches online", `${sum.managed_online} / ${sum.managed}`),
-      tile("Clients", sum.clients),
-      tile("Active alerts", alerts.length, alerts.length ? `${crit} critical, ${alerts.length - crit} warning` : "none", crit ? "alerting" : ""),
-    ),
-    h("div", { class: "grid two" },
-      h("div", { class: "card" }, h("div", { class: "toolbar" }, h("h2", {}, "Top devices by traffic"), h("span", { class: "spacer" }), h("span", { class: "muted small" }, "now · last 24 h")), topDevBox),
-      h("div", { class: "card" }, h("div", { class: "toolbar" }, h("h2", {}, "Device summary"), h("span", { class: "spacer" }), h("a", { href: "#/devices" }, "All devices")), deviceSummary(sum)),
-    ),
-    h("div", { class: "card" }, h("div", { class: "toolbar" }, h("h2", {}, "Availability map"), h("span", { class: "spacer" }),
-      h("span", { class: "muted small" }, `${sum.up} up, ${sum.down} down, ${sum.pending} pending`)), map),
-    h("div", { class: "grid three" },
-      h("div", { class: "card" }, h("h2", {}, "Busiest devices (CPU)"), top(topCpu, (d) => d.facts.cpu_pct, fmtPct, (d) => "#/device/" + encodeURIComponent(d.name))),
-      h("div", { class: "card" }, h("h2", {}, "Memory use"), top(topMem, (d) => d.facts.mem_pct, fmtPct, (d) => "#/device/" + encodeURIComponent(d.name))),
-      h("div", { class: "card" }, h("h2", {}, "Top ports by traffic"), top(topPorts, portTotal, fmtBps, (p) => `#/device/${encodeURIComponent(p.device)}/Ports/${encodeURIComponent(p.name)}`, portMax)),
-    ),
-    h("div", { class: "grid two" },
-      h("div", { class: "card" }, h("div", { class: "toolbar" }, h("h2", {}, "Active alerts"), h("span", { class: "spacer" }), h("a", { href: "#/alerts" }, "All alerts")), alertsTable(alerts.slice(0, 10), true)),
-      h("div", { class: "card" }, h("div", { class: "toolbar" }, h("h2", {}, "Recent events"), h("span", { class: "spacer" }), h("a", { href: "#/events" }, "Event log")), eventsTable(sum.events.slice(0, 8))),
-    ),
-    h("div", { class: "card" }, h("div", { class: "toolbar" }, h("h2", {}, "Syslog"), h("span", { class: "spacer" }), h("a", { href: "#/syslog" }, "All syslog")),
-      slog.enabled ? syslogTable(slog.messages, true) : syslogOff(slog)),
-    h("p", { class: "muted" }, "netctl " + sum.version),
+  const tiles = h("div", { class: "grid tiles" },
+    tile("devices", "Devices up", `${sum.up} / ${sum.devices}`, sum.down ? `${sum.down} down` : sum.pending ? `${sum.pending} not polled yet` : "all reachable"),
+    tile("ports", "Ports up", `${sum.ports_up} / ${sum.ports}`, `${sum.ports_disabled} disabled`),
+    tile("managed", "Managed APs & switches online", `${sum.managed_online} / ${sum.managed}`),
+    tile("clients", "Clients", sum.clients),
+    tile("alerts", "Active alerts", alerts.length, alerts.length ? `${crit} critical, ${alerts.length - crit} warning` : "none", crit ? "alerting" : ""),
+  );
+  // Every widget is one card in a single grid, so any of them can be dragged anywhere.
+  const widget = (key, title, size, head, ...kids) => h("div", { class: "card widget" + (size ? " " + size : ""), "data-key": key, "data-title": title },
+    h("div", { class: "toolbar" }, h("h2", {}, title), h("span", { class: "spacer" }), ...head), ...kids);
+  const dash = h("div", { class: "dash" },
+    widget("toptraffic", "Top devices by traffic", "", [h("span", { class: "muted small" }, "now · last 24 h")], topDevBox),
+    widget("summary", "Device summary", "", [h("a", { href: "#/devices" }, "All devices")], deviceSummary(sum)),
+    widget("availmap", "Availability map", "wide", [h("span", { class: "muted small" }, `${sum.up} up, ${sum.down} down, ${sum.pending} pending`)], map),
+    widget("cpu", "Busiest devices (CPU)", "", [], top(topCpu, (d) => d.facts.cpu_pct, fmtPct, (d) => "#/device/" + encodeURIComponent(d.name))),
+    widget("mem", "Memory use", "", [], top(topMem, (d) => d.facts.mem_pct, fmtPct, (d) => "#/device/" + encodeURIComponent(d.name))),
+    widget("topports", "Top ports by traffic", "", [], top(topPorts, portTotal, fmtBps, (p) => `#/device/${encodeURIComponent(p.device)}/Ports/${encodeURIComponent(p.name)}`, portMax)),
+    widget("alerts", "Active alerts", "", [h("a", { href: "#/alerts" }, "All alerts")], alertsTable(alerts.slice(0, 10), true)),
+    widget("events", "Recent events", "", [h("a", { href: "#/events" }, "Event log")], eventsTable(sum.events.slice(0, 8))),
+    widget("syslog", "Syslog", "wide", [h("a", { href: "#/syslog" }, "All syslog")], slog.enabled ? syslogTable(slog.messages, true) : syslogOff(slog)),
+  );
+  sortable(tiles, "netctl.dash.tiles");
+  sortable(dash, "netctl.dash.widgets");
+  const reset = h("button", { type: "button", class: "small ghost", onclick: () => { localStorage.removeItem("netctl.dash.tiles"); localStorage.removeItem("netctl.dash.widgets"); viewOverview(); } }, "Reset layout");
+  main().replaceChildren(tiles, dash,
+    h("p", { class: "muted toolbar" }, "netctl " + sum.version, h("span", { class: "spacer" }), h("span", { class: "small" }, "Drag the ⠿ handle on a tile or widget to move it. The layout is remembered in this browser."), reset),
   );
 }
 
@@ -629,6 +733,7 @@ function deviceTabsFor(d) {
     ["Wireless", has("managed_devices") || has("client_list")],
     ["Firewall", has("firewall_rules") || d.kind === "fortigate" || d.kind === "opnsense"],
     ["Alerts", true],
+    ["Syslog", true],
     ["Logs", true],
     ["Backups", true],
     ["Console", true],
@@ -669,7 +774,7 @@ async function viewDevice(name, tab, sub) {
   const body = h("div");
   main().replaceChildren(head, tabs, body);
   const fn = { Overview: tabOverview, Graphs: tabGraphs, Health: tabHealth, Ports: tabPorts, VLANs: tabVlans, Neighbours: tabNeighbors, Inventory: tabInventory, ARP: tabArp,
-    Wireless: tabWireless, Firewall: tabFirewall, Alerts: tabAlerts, Logs: tabLogs, Backups: tabBackups, Console: tabConsole }[tab];
+    Wireless: tabWireless, Firewall: tabFirewall, Alerts: tabAlerts, Syslog: tabSyslog, Logs: tabLogs, Backups: tabBackups, Console: tabConsole }[tab];
   await fn(d, body, sub, sp);
 }
 
@@ -778,7 +883,7 @@ async function tabOverview(d, body) {
       ["Uptime", f.uptime_secs != null ? fmtUptime(f.uptime_secs) : null],
       ["Description", f.description],
     ])),
-    h("div", { class: "card" }, trafficBox),
+    h("div", { class: "card", "data-key": "Overall traffic", "data-title": "Overall traffic" }, trafficBox),
     ifs.length ? card(h("div", { class: "toolbar" }, h("h2", {}, "Ports"), h("span", { class: "spacer" }), h("a", { href: `#/device/${encodeURIComponent(d.name)}/Ports` }, "All ports")),
       h("div", { class: "pcounts" },
         h("span", {}, h("strong", {}, counts.total), " total"),
@@ -808,7 +913,13 @@ async function tabOverview(d, body) {
     (d.managed_devices || []).length ? card("Managed devices", kv([
       ["Online", `${d.managed_online} of ${d.managed}`], ["Clients", d.clients]])) : null,
   );
-  body.replaceChildren(h("div", { class: "grid devgrid" }, left, right));
+  const keyCards = (col, prefix) => [...col.children].forEach((c, n) => { if (c.dataset.key) return; c.dataset.key = prefix + (c.querySelector("h2")?.textContent || n).replace(/\s*\(.*$/, ""); c.dataset.title = c.querySelector("h2")?.textContent || "card"; });
+  keyCards(left, ""); keyCards(right, "");
+  sortable(left, "netctl.device.left");
+  sortable(right, "netctl.device.right");
+  body.replaceChildren(h("div", { class: "grid devgrid" }, left, right),
+    h("p", { class: "muted small toolbar" }, h("span", {}, "Drag the ⠿ handle on a box to rearrange this page. The order is kept for every device."), h("span", { class: "spacer" }),
+      h("button", { type: "button", class: "small ghost", onclick: () => { localStorage.removeItem("netctl.device.left"); localStorage.removeItem("netctl.device.right"); tabOverview(d, body); } }, "Reset layout")));
   await loadCharts();
 }
 
@@ -889,7 +1000,7 @@ function portColumns(showDevice) {
   return [
     ...(showDevice ? [{ label: "Device", sort: (i) => i.device, get: (i) => h("a", { href: `#/device/${encodeURIComponent(i.device)}/Ports` }, i.device) }] : []),
     { label: "Status", sort: portState, get: (i) => { const st = portState(i); return status({ up: "up", down: "down", disabled: "pending" }[st] || "unknown", st); } },
-    { label: "Port", sort: (i) => i.name, get: (i) => showDevice ? h("a", { href: `#/device/${encodeURIComponent(i.device)}/Ports/${encodeURIComponent(i.name)}` }, i.name) : i.name },
+    { label: "Port", fixed: true, sort: (i) => i.name, get: (i) => showDevice ? h("a", { href: `#/device/${encodeURIComponent(i.device)}/Ports/${encodeURIComponent(i.name)}` }, i.name) : i.name },
     { label: "Description", sort: (i) => i.description, get: (i) => i.description },
     { label: "Changed", num: true, sort: (i) => i.last_change_secs, get: (i) => (i.last_change_secs == null ? null : h("span", { title: fmtTime(Date.now() / 1000 - i.last_change_secs) }, fmtUptime(i.last_change_secs) + " ago")) },
     { label: "Speed", num: true, sort: (i) => i.speed_mbps, get: (i) => fmtSpeed(i.speed_mbps) },
@@ -907,6 +1018,9 @@ function portColumns(showDevice) {
     { label: "PoE", get: (i) => (i.poe_delivering == null ? null : i.poe_delivering ? "powering" : "off") },
   ];
 }
+
+// Columns hidden until someone turns them on.
+const PORT_HIDDEN = ["Pkts in", "Pkts out", "Errors in/out", "MAC", "PoE"];
 
 function portFilter(all, render) {
   const filter = h("input", { type: "search", placeholder: "Filter ports…" });
@@ -945,11 +1059,12 @@ async function tabPorts(d, body, sub) {
     graph.replaceChildren(h("div", { class: "card" }, box));
     load().then(() => graph.scrollIntoView({ behavior: "smooth", block: "nearest" }));
   };
-  const cols = [...portColumns(false), { label: "", get: (i) => h("button", { class: "small", type: "button", onclick: () => portActions(d, i) }, "Change…") }];
-  const f = portFilter(ifs, (rows) => list.replaceChildren(table(cols, rows, { onRow: showGraph, empty: ifs.length ? "No ports match." : "No interfaces reported (add SNMP, or check the driver credentials)." })));
+  const allCols = [...portColumns(false), { label: "", get: (i) => h("button", { class: "small", type: "button", onclick: () => portActions(d, i) }, "Change…") }];
+  const cc = columnChooser(allCols, "netctl.ports.device.cols", () => f.apply(), PORT_HIDDEN);
+  const f = portFilter(ifs, (rows) => list.replaceChildren(table(cc.visible(), rows, { onRow: showGraph, empty: ifs.length ? "No ports match." : "No interfaces reported (add SNMP, or check the driver credentials)." })));
   f.apply();
   body.replaceChildren(graph, h("div", { class: "card" },
-    h("div", { class: "toolbar" }, h("h2", {}, `Ports (${ifs.length})`), h("span", { class: "spacer" }), ...f.controls),
+    h("div", { class: "toolbar" }, h("h2", {}, `Ports (${ifs.length})`), h("span", { class: "spacer" }), ...f.controls, cc.control),
     h("p", { class: "muted" }, "Click a port for its traffic, packet and error graphs. Click a column title to sort."), list));
   const pre = sub && ifs.find((i) => i.name === sub);
   if (pre) showGraph(pre);
@@ -1020,10 +1135,25 @@ async function tabAlerts(d, body) {
 }
 
 async function tabLogs(d, body) {
-  const [evs, slog] = await Promise.all([api(`/events?device=${encodeURIComponent(d.name)}&limit=500`), api(`/syslog?device=${encodeURIComponent(d.name)}&limit=500`)]);
+  const evs = await api(`/events?device=${encodeURIComponent(d.name)}&limit=500`);
+  body.replaceChildren(card(`netctl events for ${d.name} (${evs.length})`, eventsTable(evs, false)));
+}
+
+// Syslog: messages the device sent to netctl, and the device's own log buffer read over SSH.
+async function tabSyslog(d, body) {
+  const slog = await api(`/syslog?device=${encodeURIComponent(d.name)}&limit=500`);
+  const bufBox = h("div", {}, h("p", { class: "muted" }, "Reads the log kept on the device (for example show logging) over SSH."));
+  const readBtn = h("button", { type: "button", class: "primary", onclick: async () => {
+    readBtn.disabled = true; readBtn.textContent = "Reading…";
+    try {
+      const r = await api(`/devices/${encodeURIComponent(d.name)}/devicelog`);
+      bufBox.replaceChildren(r.ok ? h("div", {}, h("div", { class: "muted small" }, r.command), cliPre(r.text)) : h("p", { class: "sev critical" }, r.error));
+    } catch (e) { bufBox.replaceChildren(h("p", { class: "sev critical" }, e.message)); }
+    readBtn.disabled = false; readBtn.textContent = "Read again";
+  } }, "Read device log");
   body.replaceChildren(
-    card(`Syslog (${slog.messages.length})`, slog.enabled ? syslogTable(slog.messages, false) : syslogOff(slog)),
-    card(`Event log (${evs.length})`, eventsTable(evs, false)));
+    card(h("div", { class: "toolbar" }, h("h2", {}, "Device log buffer"), h("span", { class: "spacer" }), readBtn), bufBox),
+    card(`Syslog received (${slog.messages.length})`, slog.enabled ? syslogTable(slog.messages, false) : syslogOff(slog)));
 }
 
 async function tabWireless(d, body) {
@@ -1115,7 +1245,7 @@ function backupsTable(list, { showDevice, reload }) {
     { label: "Size", num: true, get: (b) => (b.size / 1024).toFixed(1) + " KB" },
     { label: "Changed", get: (b) => (b.changed ? "yes" : "no") },
     { label: "", get: (b) => h("span", {},
-      h("button", { class: "small", type: "button", onclick: async () => { const r = await api(`/backups/${b.id}`); showOutput(`${b.device} backup #${b.id}`, r.content); } }, "View"), " ",
+      h("button", { class: "small", type: "button", onclick: async () => { const r = await api(`/backups/${b.id}`); showOutput(`${b.device} backup #${b.id}`, r.content, { cli: true }); } }, "View"), " ",
       h("button", { class: "small", type: "button", onclick: async () => { const r = await api(`/backups/${b.id}/diff`); const dlg = $("#modal"), form = $("#modal-form"); dlg.style.width = "min(1000px, 95vw)"; form.replaceChildren(h("h2", {}, `Changes in #${b.id}` + (r.from ? ` since #${r.from}` : "")), r.diff ? diffView(r.diff) : h("p", { class: "muted" }, r.note || "No differences."), h("div", { class: "actions" }, h("button", { type: "submit", class: "primary" }, "Close"))); form.onsubmit = () => { dlg.style.width = ""; }; dlg.showModal(); } }, "Diff"), " ",
       h("button", { class: "small", type: "button", onclick: () => downloadBackup(b) }, "Download"), " ",
       h("button", { class: "small danger", type: "button", onclick: async () => {
@@ -1144,7 +1274,7 @@ async function tabBackups(d, body) {
 }
 
 async function tabConsole(d, body) {
-  const out = h("pre", { class: "output" }, "Output appears here.");
+  const out = h("div", {}, h("pre", { class: "output" }, "Output appears here."));
   const cmd = h("input", { type: "text", placeholder: "show interfaces status", style: null });
   cmd.style.width = "100%";
   const cfg = h("textarea", { placeholder: "interface GigabitEthernet1/0/5\n description printer\n switchport access vlan 30" });
@@ -1155,17 +1285,25 @@ async function tabConsole(d, body) {
   const apiB = h("textarea", { placeholder: "{ \"json\": \"body\" }" });
   const run = async (action, label, mutating) => {
     if (mutating && !(await confirmBox(label + " on " + d.name + "?", "This changes the device configuration.", "Apply"))) return;
-    out.textContent = "Running…";
+    out.replaceChildren(h("pre", { class: "output" }, "Running…"));
     try {
       const r = await post(`/devices/${encodeURIComponent(d.name)}/actions`, action);
-      out.textContent = (r.ok === false ? "FAILED\n" : "") + (r.output || "(no output)");
-    } catch (e) { out.textContent = "Error: " + e.message; }
+      const failed = r.ok === false;
+      const hint = failed && action.type === "run_command" && /invalid input|unrecognized command|bad command|unknown command|incomplete command/i.test(r.output || "") ? invalidHint(d.kind, action.command) : "";
+      out.replaceChildren(
+        h("div", { class: "muted small" }, action.type === "run_command" ? `${d.name}: ${action.command}` : label),
+        ...(failed ? [h("p", { class: "sev critical" }, action.type === "run_command" ? "The device rejected the command." : "The device reported a failure.")] : []),
+        ...(hint ? [h("p", { class: "sev info" }, hint)] : []),
+        cliPre(r.output || "(no output)"));
+    } catch (e) { out.replaceChildren(h("p", { class: "sev critical" }, e.message)); }
   };
   body.replaceChildren(h("div", { class: "grid two" },
     h("div", {},
       h("div", { class: "card" }, h("h2", {}, "Run a command"),
         h("p", { class: "muted" }, "Runs over SSH (or the vendor API for Aruba show commands) and shows the output."),
-        h("form", { onsubmit: (e) => { e.preventDefault(); if (cmd.value.trim()) run({ type: "run_command", command: cmd.value }, "Run"); } }, cmd,
+        h("form", { onsubmit: (e) => { e.preventDefault(); if (cmd.value.trim()) run({ type: "run_command", command: cmd.value.trim() }, "Run"); } }, cmd,
+          h("div", { class: "quick" }, h("span", { class: "muted small" }, "Common:"), ...(QUICK_CMDS[d.kind] || []).map((c) =>
+            h("button", { type: "button", class: "small", onclick: () => { cmd.value = c; run({ type: "run_command", command: c }, "Run"); } }, c))),
           h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Run")))),
       h("div", { class: "card" }, h("h2", {}, "Push configuration"),
         h("p", { class: "muted" }, "Lines are sent in configuration mode (configure terminal … end) and saved when the box is ticked."),
@@ -1477,11 +1615,12 @@ async function viewPorts() {
   setNav("ports");
   const all = await api("/ports");
   const list = h("div");
-  const f = portFilter(all, (rows) => list.replaceChildren(table(portColumns(true), rows, { sortBy: 0,
+  const cc = columnChooser(portColumns(true), "netctl.ports.all.cols", () => f.apply(), PORT_HIDDEN);
+  const f = portFilter(all, (rows) => list.replaceChildren(table(cc.visible(), rows, { sortBy: 0,
     onRow: (i) => (location.hash = `#/device/${encodeURIComponent(i.device)}/Ports/${encodeURIComponent(i.name)}`), empty: "No ports match." })));
   f.apply();
   main().replaceChildren(h("div", { class: "card" },
-    h("div", { class: "toolbar" }, h("h2", {}, `All ports (${all.length})`), h("span", { class: "spacer" }), ...f.controls), list));
+    h("div", { class: "toolbar" }, h("h2", {}, `All ports (${all.length})`), h("span", { class: "spacer" }), ...f.controls, cc.control), list));
 }
 
 async function viewAlerts() {
@@ -1529,7 +1668,7 @@ async function route() {
     else if (parts[0] === "audit") await viewAudit();
     else {
       await viewOverview();
-      refreshTimer = setInterval(() => { if (!$("#modal").open && !document.hidden) viewOverview().catch(() => {}); }, 30000);
+      refreshTimer = setInterval(() => { if (!$("#modal").open && !document.hidden) if (!document.querySelector(".dragging")) viewOverview().catch(() => {}); }, 30000);
     }
   } catch (e) {
     if (e.message !== "Sign in required") main().replaceChildren(h("div", { class: "card" }, h("p", { class: "sev critical" }, e.message)));

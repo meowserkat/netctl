@@ -44,6 +44,15 @@ impl Dialect {
     fn needs_enable(&self) -> bool {
         matches!(self, Dialect::CiscoIos | Dialect::TplinkJetstream)
     }
+    pub fn log_command(&self) -> &'static str {
+        match self {
+            Dialect::CiscoIos => "show logging",
+            Dialect::TplinkJetstream => "show logging buffer",
+            Dialect::ArubaInstant => "show log system",
+            Dialect::FortiOs => "execute log display",
+            Dialect::Shell => "tail -n 300 /var/log/messages",
+        }
+    }
     pub fn running_config(&self) -> &'static str {
         match self {
             Dialect::CiscoIos | Dialect::TplinkJetstream | Dialect::ArubaInstant => "show running-config",
@@ -486,22 +495,33 @@ impl Cli {
     }
 
     /// Send one command and return its output without the echoed command and prompt.
-    pub async fn send(&mut self, cmd: &str) -> Result<String> {
+    /// Errors from the device are returned as text, not as a failure.
+    pub async fn send_raw(&mut self, cmd: &str) -> Result<String> {
         self.write(&format!("{cmd}\r")).await?;
         let raw = self.read_until_prompt().await?;
         let mut lines: Vec<&str> = raw.lines().collect();
-        if lines.first().is_some_and(|l| l.contains(cmd.trim())) {
+        // Some devices start with a blank line before echoing the command.
+        while lines.first().is_some_and(|l| l.trim().is_empty()) {
+            lines.remove(0);
+        }
+        if lines.first().is_some_and(|l| l.trim_end().ends_with(cmd.trim())) {
             lines.remove(0);
         }
         if lines.last().is_some_and(|l| PROMPT_RE.is_match(l)) {
             lines.pop();
         }
-        let out = lines.join("\n");
+        Ok(lines.join("\n"))
+    }
+
+    /// Like `send_raw`, but a device error ("% Invalid input") is a failure.
+    pub async fn send(&mut self, cmd: &str) -> Result<String> {
+        let out = self.send_raw(cmd).await?;
         if looks_like_error(&out) {
             bail!("device rejected {cmd:?}: {}", out.trim());
         }
         Ok(out)
     }
+
 
     /// Send many commands, stopping at the first error. Returns a transcript.
     pub async fn send_all(&mut self, cmds: &[String]) -> Result<String> {
@@ -532,7 +552,7 @@ fn tail(s: &str, n: usize) -> &str {
     &s[start..]
 }
 
-fn looks_like_error(out: &str) -> bool {
+pub fn looks_like_error(out: &str) -> bool {
     static ERR: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?mi)^\s*(% ?invalid input|% ?incomplete command|% ?ambiguous command|% ?unknown command|error: |command parse error|command fail|unknown action|invalid command|.*: command not found|.*no such file or directory)").unwrap()
     });
