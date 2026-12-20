@@ -104,6 +104,19 @@ pub struct Event {
 }
 
 #[derive(Debug, Serialize)]
+pub struct SyslogEntry {
+    pub id: i64,
+    pub ts: i64,
+    pub device: String,
+    pub source: String,
+    pub facility: u8,
+    pub severity: u8,
+    pub level: &'static str,
+    pub program: String,
+    pub message: String,
+}
+
+#[derive(Debug, Serialize)]
 pub struct ActiveAlert {
     pub device: String,
     pub key: String,
@@ -179,6 +192,10 @@ impl Store {
                 PRIMARY KEY(device, sensor, ts));
             CREATE TABLE IF NOT EXISTS devices_meta (device TEXT PRIMARY KEY, first_seen INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS syslog (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, device TEXT NOT NULL, source TEXT NOT NULL,
+                facility INTEGER NOT NULL, severity INTEGER NOT NULL, program TEXT NOT NULL, message TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS syslog_dev_idx ON syslog(device, id);
             CREATE TABLE IF NOT EXISTS alerts (
                 device TEXT NOT NULL, key TEXT NOT NULL, severity TEXT NOT NULL, message TEXT NOT NULL,
                 since INTEGER NOT NULL, PRIMARY KEY(device, key));
@@ -317,6 +334,53 @@ impl Store {
         sync_alerts(&tx, ts, device, &crate::alerts::evaluate(result))?;
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn add_syslog(&self, device: &str, source: &str, p: &crate::syslog::Parsed) -> Result<()> {
+        let db = self.db.lock().unwrap();
+        let msg: String = p.message.chars().take(4000).collect();
+        let prog: String = p.program.chars().take(64).collect();
+        db.execute(
+            "INSERT INTO syslog(ts, device, source, facility, severity, program, message) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            params![now(), device, source, p.facility, p.severity, prog, msg],
+        )?;
+        Ok(())
+    }
+
+    /// Newest syslog messages, optionally for one device, at or above a severity
+    /// (0 = emergency … 7 = debug) and containing `q`.
+    pub fn syslog(&self, device: Option<&str>, max_severity: u8, q: Option<&str>, limit: i64) -> Result<Vec<SyslogEntry>> {
+        let db = self.db.lock().unwrap();
+        let like = q.filter(|q| !q.is_empty()).map(|q| format!("%{}%", q.replace('%', "\\%").replace('_', "\\_")));
+        let mut st = db.prepare(
+            "SELECT id, ts, device, source, facility, severity, program, message FROM syslog
+             WHERE (?1 IS NULL OR device=?1) AND severity <= ?2
+               AND (?3 IS NULL OR message LIKE ?3 ESCAPE '\\' OR program LIKE ?3 ESCAPE '\\' OR device LIKE ?3 ESCAPE '\\')
+             ORDER BY id DESC LIMIT ?4",
+        )?;
+        let v = st
+            .query_map(params![device, max_severity, like, limit], |r| {
+                let sev: u8 = r.get(5)?;
+                Ok(SyslogEntry {
+                    id: r.get(0)?,
+                    ts: r.get(1)?,
+                    device: r.get(2)?,
+                    source: r.get(3)?,
+                    facility: r.get(4)?,
+                    severity: sev,
+                    level: crate::syslog::LEVELS[(sev as usize).min(7)],
+                    program: r.get(6)?,
+                    message: r.get(7)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+        Ok(v)
+    }
+
+    /// When the device last answered a poll.
+    pub fn last_up(&self, device: &str) -> Result<Option<i64>> {
+        let db = self.db.lock().unwrap();
+        Ok(db.query_row("SELECT MAX(ts) FROM dev_samples WHERE device=?1 AND up=1", [device], |r| r.get(0))?)
     }
 
     /// Active alerts, worst first.
@@ -629,6 +693,7 @@ impl Store {
         db.execute("DELETE FROM dev_samples WHERE ts < ?1", [cutoff])?;
         db.execute("DELETE FROM sensor_samples WHERE ts < ?1", [cutoff])?;
         db.execute("DELETE FROM events WHERE ts < ?1", [cutoff])?;
+        db.execute("DELETE FROM syslog WHERE ts < ?1", [cutoff])?;
         db.execute("DELETE FROM if_hourly WHERE ts < ?1", [hist])?;
         db.execute("DELETE FROM dev_hourly WHERE ts < ?1", [hist])?;
         db.execute("DELETE FROM sensor_hourly WHERE ts < ?1", [hist])?;

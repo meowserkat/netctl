@@ -173,7 +173,8 @@ impl Engine {
     /// Poll with the given settings and, separately, try the SSH login, so the result
     /// says whether SSH works even when SNMP or the API supplied the data.
     pub async fn test_device(&self, input: Value, existing: Option<&str>) -> Result<(Result<crate::model::Snapshot>, Option<Result<String>>)> {
-        let old = existing.filter(|n| self.is_app_device(n)).and_then(|n| self.node(n).ok());
+        // Blank secret fields reuse the stored ones, for config-file devices too.
+        let old = existing.and_then(|n| self.node(n).ok());
         let d = self.prepare_device(input, old.as_ref().map(|n| &n.cfg))?;
         let node = Node::new(d)?;
         let ssh = async {
@@ -314,8 +315,16 @@ impl Engine {
         }
     }
 
-    /// Background loops: polling, backup schedule, housekeeping.
+    /// The device whose configured address is `ip` (for syslog).
+    pub fn device_for_ip(&self, ip: std::net::IpAddr) -> Option<String> {
+        self.nodes.read().unwrap().iter().find(|(_, n)| crate::syslog::ip_matches(&n.cfg.host, ip)).map(|(k, _)| k.clone())
+    }
+
+    /// Background loops: polling, backup schedule, housekeeping, syslog.
     pub fn spawn_background(self: &Arc<Self>) {
+        if let Some(addr) = self.cfg.server.syslog_listen.clone() {
+            crate::syslog::spawn(self.clone(), addr);
+        }
         let me = self.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(me.cfg.server.poll_interval_secs.max(30)));

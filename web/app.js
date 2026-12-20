@@ -394,37 +394,154 @@ function showLogin() {
   input.focus();
 }
 
+// ---- device groups, as in LibreNMS's Devices menu
+const KIND_TYPE = { cisco_ios: "Network", tplink_switch: "Network", fortigate: "Firewall", opnsense: "Firewall", omada: "Wireless", tplink_ap: "Wireless", aruba_instant: "Wireless", snmp: "Server" };
+const DEVICE_TYPES = ["Network", "Firewall", "Wireless", "Server"];
+const devState = (d) => (d.status === "up" ? ((d.warnings || []).length || d.alerts ? "warn" : "up") : d.status);
+const upDown = (d) => {
+  if (d.status === "up") return d.facts?.uptime_secs != null ? fmtUptime(d.facts.uptime_secs) : "up";
+  if (d.status === "down") return h("span", { class: "down-text" }, d.last_up ? `down ${fmtUptime(Date.now() / 1000 - d.last_up)}` : "down");
+  return "not polled yet";
+};
+
+function deviceSummary(sum) {
+  const row = (label, cls, dev, ports, health) => h("tr", {}, h("th", {}, h("span", { class: "sev " + cls }, label)), h("td", { class: "num" }, dev), h("td", { class: "num" }, ports), h("td", { class: "num" }, health));
+  return h("div", { class: "table-wrap" }, h("table", { class: "summary" },
+    h("thead", {}, h("tr", {}, h("th", {}, "Summary"), h("th", { class: "num" }, "Devices"), h("th", { class: "num" }, "Ports"), h("th", { class: "num" }, "Health"))),
+    h("tbody", {},
+      row("Up", "ok", sum.up, sum.ports_up, sum.sensors_ok),
+      row("Down", "critical", sum.down, sum.ports_down, sum.sensors_alert),
+      row("Disabled / not polled", "", sum.pending, sum.ports_disabled, sum.sensors - sum.sensors_ok - sum.sensors_alert),
+      h("tr", { class: "total" }, h("th", {}, "Total"), h("td", { class: "num" }, sum.devices), h("td", { class: "num" }, sum.ports), h("td", { class: "num" }, sum.sensors)))));
+}
+
+function syslogTable(list, showDevice = true) {
+  return table([
+    { label: "Time", sort: (m) => m.id, get: (m) => fmtTime(m.ts) },
+    { label: "Level", sort: (m) => m.severity, get: (m) => h("span", { class: "sev " + (m.severity <= 3 ? "critical" : m.severity === 4 ? "warning" : m.severity === 5 ? "info" : "") }, m.level) },
+    ...(showDevice ? [{ label: "Hostname", sort: (m) => m.device, get: (m) => m.device === m.source ? m.source : h("a", { href: `#/device/${encodeURIComponent(m.device)}/Logs` }, m.device) }] : []),
+    { label: "Program", sort: (m) => m.program, get: (m) => m.program },
+    { label: "Message", get: (m) => h("span", { class: "msg" }, m.message) },
+  ], list, { empty: "No syslog messages yet." });
+}
+const syslogOff = (r) => h("p", { class: "muted" }, "The syslog receiver is off. Set syslog_listen = \"0.0.0.0:514\" under [server] in netctl.toml, restart, and point your devices' syslog at this server.");
+
+async function viewSyslog() {
+  setNav("syslog");
+  const devs = await api("/devices");
+  const q = h("input", { type: "search", placeholder: "Search messages, programs, devices…" });
+  const lvl = h("select", {}, h("option", { value: "7" }, "All levels"), ...[0, 1, 2, 3, 4, 5, 6].map((i) => h("option", { value: String(i) }, `${["Emergency", "Alert", "Critical", "Error", "Warning", "Notice", "Info"][i]} and worse`)));
+  const dev = h("select", {}, h("option", { value: "" }, "All devices"), ...devs.map((d) => h("option", { value: d.name }, d.name)));
+  const box = h("div");
+  const load = async () => {
+    const p = new URLSearchParams({ level: lvl.value, limit: "500" });
+    if (q.value) p.set("q", q.value);
+    if (dev.value) p.set("device", dev.value);
+    const r = await api("/syslog?" + p);
+    box.replaceChildren(r.enabled ? h("p", { class: "muted small" }, `Receiving on udp://${r.listen}. Showing the newest ${r.messages.length}.`) : syslogOff(r), syslogTable(r.messages));
+  };
+  let t;
+  q.addEventListener("input", () => { clearTimeout(t); t = setTimeout(load, 300); });
+  lvl.addEventListener("change", load);
+  dev.addEventListener("change", load);
+  main().replaceChildren(h("div", { class: "card" }, h("div", { class: "toolbar" }, h("h2", {}, "Syslog"), h("span", { class: "spacer" }), dev, lvl, q,
+    h("button", { type: "button", onclick: load }, "Refresh")), box));
+  await load();
+}
+
+// Devices page: LibreNMS-style list with type groups, filters, Basic/Detail lists and graph views.
+async function viewDevices(type) {
+  setNav("devices");
+  const devs = await api("/devices");
+  const uniq = (f) => [...new Set(devs.map(f).filter(Boolean))].sort();
+  const mkSel = (label, opts) => h("select", {}, h("option", { value: "" }, label), ...opts.map((o) => h("option", { value: o }, o)));
+  const q = h("input", { type: "search", placeholder: "Search name, address, model…" });
+  const fStatus = mkSel("Any status", ["up", "down", "pending"]);
+  const fOs = mkSel("All OS", uniq((d) => KIND[d.kind] || d.kind));
+  const fVer = mkSel("All versions", uniq((d) => d.facts?.os_version));
+  const fPlat = mkSel("All platforms", uniq((d) => d.facts?.model));
+  const fLoc = mkSel("All locations", uniq((d) => d.site || d.facts?.location));
+  let mode = sessionStorage.getItem("netctl.devmode") || "Detail";
+  const modes = h("span", { class: "range" });
+  const box = h("div");
+  const pick = (m) => { mode = m; sessionStorage.setItem("netctl.devmode", m); render(); };
+  const chips = h("div", { class: "range typechips" },
+    h("a", { class: "btn small" + (!type ? " active" : ""), href: "#/devices" }, `All (${devs.length})`),
+    ...DEVICE_TYPES.map((t) => h("a", { class: "btn small" + (type === t ? " active" : ""), href: "#/devices/type/" + t }, `${t} (${devs.filter((d) => KIND_TYPE[d.kind] === t).length})`)));
+  const rows = () => devs.filter((d) => (!type || KIND_TYPE[d.kind] === type)
+    && (!q.value || JSON.stringify([d.name, d.host, d.facts?.hostname, d.facts?.model, d.facts?.serial, d.tags]).toLowerCase().includes(q.value.toLowerCase()))
+    && (!fStatus.value || d.status === fStatus.value)
+    && (!fOs.value || (KIND[d.kind] || d.kind) === fOs.value)
+    && (!fVer.value || d.facts?.os_version === fVer.value)
+    && (!fPlat.value || d.facts?.model === fPlat.value)
+    && (!fLoc.value || (d.site || d.facts?.location) === fLoc.value));
+  const link = (d, tab) => `#/device/${encodeURIComponent(d.name)}` + (tab ? "/" + tab : "");
+  const render = () => {
+    modes.replaceChildren(h("span", { class: "muted small" }, "Lists:"), ...["Basic", "Detail"].map((m) => h("button", { type: "button", class: "small" + (mode === m ? " active" : ""), onclick: () => pick(m) }, m)),
+      h("span", { class: "muted small" }, " Graphs:"), ...["Bits", "CPU", "Memory", "Temperature"].map((m) => h("button", { type: "button", class: "small" + (mode === m ? " active" : ""), onclick: () => pick(m) }, m)));
+    const list = rows();
+    if (mode === "Basic") {
+      box.replaceChildren(table([
+        { label: "Status", sort: (d) => d.status, get: (d) => status(devState(d), d.status) },
+        { label: "Device", sort: (d) => d.name, get: (d) => h("a", { href: link(d) }, d.name) },
+        { label: "Type", sort: (d) => KIND_TYPE[d.kind], get: (d) => KIND_TYPE[d.kind] },
+        { label: "Address", sort: (d) => d.host, get: (d) => d.host },
+        { label: "Location", sort: (d) => d.site || d.facts?.location, get: (d) => d.site || d.facts?.location },
+      ], list, { sortBy: 1, onRow: (d) => (location.hash = link(d)), empty: "No devices match." }));
+    } else if (mode === "Detail") {
+      box.replaceChildren(table([
+        { label: "", sort: (d) => d.status, get: (d) => h("span", { class: "stripe " + devState(d), title: d.status }) },
+        { label: "Device", sort: (d) => d.name, get: (d) => h("div", {}, h("a", { href: link(d), class: d.status === "down" ? "down-text" : "" }, d.name), h("div", { class: "muted small" }, [d.facts?.hostname, d.host].filter((x, i, a) => x && a.indexOf(x) === i).join(" · "))) },
+        { label: "Metrics", sort: (d) => d.ports, get: (d) => h("div", { class: "metrics" },
+          d.ports != null ? h("a", { href: link(d, "Ports"), title: "Ports" }, `${d.ports} ports`) : null,
+          d.sensors ? h("a", { href: link(d, "Health"), title: "Sensors", class: d.sensors_alert ? "down-text" : "" }, `${d.sensors} sensors`) : null,
+          d.managed ? h("a", { href: link(d, "Wireless") }, `${d.managed} APs/switches`) : null,
+          d.clients ? h("a", { href: link(d, "Wireless") }, `${d.clients} clients`) : null) },
+        { label: "Platform", sort: (d) => d.facts?.model, get: (d) => d.facts?.model },
+        { label: "Device OS", sort: (d) => KIND[d.kind], get: (d) => h("div", {}, KIND[d.kind] || d.kind, h("div", { class: "muted small" }, d.facts?.os_version || "")) },
+        { label: "Up/down time", num: true, sort: (d) => (d.status === "up" ? d.facts?.uptime_secs : -1), get: upDown },
+        { label: "Location", sort: (d) => d.site || d.facts?.location, get: (d) => d.site || d.facts?.location },
+        { label: "Traffic", num: true, sort: (d) => d.traffic_bps, get: (d) => (d.traffic_bps == null ? null : fmtBps(d.traffic_bps)) },
+        { label: "Alerts", num: true, sort: (d) => d.alerts, get: (d) => d.alerts ? h("a", { href: link(d, "Alerts"), class: "badge alert" }, d.alerts) : null },
+        { label: "Actions", get: (d) => h("span", { class: "acts" },
+          h("a", { class: "btn small", href: link(d, "Graphs"), title: "Graphs" }, "Graphs"),
+          h("a", { class: "btn small", href: link(d, "Console"), title: "Console" }, "Console"),
+          h("a", { class: "btn small", href: `#/device/${encodeURIComponent(d.name)}/edit`, title: "Settings" }, d.editable ? "Edit" : "Settings")) },
+      ], list, { sortBy: 1, empty: "No devices match." }));
+    } else {
+      const grid = h("div", { class: "devgraphs" });
+      box.replaceChildren(list.length ? grid : h("div", { class: "empty-note" }, "No devices match."));
+      for (const d of list) {
+        const chart = h("div", { class: "thumb-chart" });
+        grid.append(h("a", { class: "devgraph", href: link(d, "Graphs") }, h("div", { class: "toolbar" }, status(devState(d), ""), h("strong", {}, d.name), h("span", { class: "spacer" }), h("span", { class: "muted small" }, "24 h")), chart));
+        api(`/devices/${encodeURIComponent(d.name)}/sparks?hours=24`).then((sp) => {
+          let pairs = [], fmt = fmtPct, yMax = 100;
+          if (mode === "Bits") { pairs = sp.traffic; fmt = fmtBps; yMax = null; }
+          else if (mode === "CPU") pairs = sp.cpu;
+          else if (mode === "Memory") pairs = sp.mem;
+          else { const k = Object.keys(sp.sensors || {}).find((x) => x.startsWith("temperature:")); pairs = k ? sp.sensors[k] : []; fmt = (v) => v.toFixed(1) + " °C"; yMax = null; }
+          chart.replaceChildren(lineChart([{ name: mode, color: "--series-1", points: (pairs || []).map(([t, v]) => ({ t, v })) }], { yFmt: fmt, yMax, height: 90, mini: true, range: { hours: 24 } }));
+        }).catch(() => {});
+      }
+    }
+  };
+  for (const el of [fStatus, fOs, fVer, fPlat, fLoc]) el.addEventListener("change", render);
+  q.addEventListener("input", render);
+  main().replaceChildren(h("div", { class: "card" },
+    h("div", { class: "toolbar" }, h("h2", {}, type ? `${type} devices` : "All devices"), h("span", { class: "spacer" }), chips,
+      h("button", { class: "primary", type: "button", onclick: () => (location.hash = "#/devices/new") }, "Add device")),
+    h("div", { class: "toolbar" }, modes),
+    h("div", { class: "toolbar filters" }, q, fStatus, fOs, fVer, fPlat, fLoc, h("button", { type: "button", onclick: () => { q.value = ""; for (const el of [fStatus, fOs, fVer, fPlat, fLoc]) el.value = ""; render(); } }, "Reset")),
+    box));
+  render();
+}
+
 // Dashboard, in the spirit of the LibreNMS default dashboard: summary tiles, an
 // availability map, top-N widgets, active alerts and the event log.
 async function viewOverview() {
   setNav("overview");
-  const [sum, devs, ports, alerts] = await Promise.all([api("/summary"), api("/devices"), api("/ports"), api("/alerts")]);
+  const [sum, devs, ports, alerts, slog] = await Promise.all([api("/summary"), api("/devices"), api("/ports"), api("/alerts"), api("/syslog?limit=10")]);
   const tile = (label, value, sub, cls) => h("div", { class: "tile" + (cls ? " " + cls : "") }, h("div", { class: "label" }, label), h("div", { class: "value" }, value), sub ? h("div", { class: "sub" }, sub) : null);
-  const filter = h("input", { type: "search", placeholder: "Filter by name, kind, site, model…" });
-  const listBox = h("div");
-  const render = () => {
-    const q = filter.value.toLowerCase();
-    const rows = devs.filter((d) => !q || JSON.stringify([d.name, d.kind, d.site, d.host, d.facts?.model, d.facts?.location, d.tags]).toLowerCase().includes(q));
-    listBox.replaceChildren(table([
-      { label: "Status", sort: (d) => d.status, get: (d) => status(d.status === "up" && d.warnings?.length ? "warn" : d.status, d.status === "up" && d.warnings?.length ? "partial" : d.status) },
-      { label: "Device", sort: (d) => d.name, get: (d) => h("a", { href: "#/device/" + encodeURIComponent(d.name) }, d.name) },
-      { label: "Type", sort: (d) => d.kind, get: (d) => KIND[d.kind] || d.kind },
-      { label: "Address", sort: (d) => d.host, get: (d) => d.host },
-      { label: "Location", sort: (d) => d.site || d.facts?.location, get: (d) => d.site || d.facts?.location },
-      { label: "Hardware", sort: (d) => d.facts?.model, get: (d) => d.facts?.model },
-      { label: "Version", get: (d) => d.facts?.os_version },
-      { label: "Uptime", num: true, sort: (d) => d.facts?.uptime_secs, get: (d) => fmtUptime(d.facts?.uptime_secs) },
-      { label: "CPU", num: true, sort: (d) => d.facts?.cpu_pct, get: (d) => meter(d.facts?.cpu_pct) },
-      { label: "Memory", num: true, sort: (d) => d.facts?.mem_pct, get: (d) => meter(d.facts?.mem_pct) },
-      { label: "Ports up", num: true, sort: (d) => d.ports, get: (d) => (d.ports ? `${d.ports_up}/${d.ports}` : null) },
-      { label: "APs/switches", num: true, sort: (d) => d.managed, get: (d) => (d.managed ? `${d.managed_online}/${d.managed}` : null) },
-      { label: "Clients", num: true, sort: (d) => d.clients, get: (d) => d.clients || null },
-      { label: "Last backup", sort: (d) => d.last_backup, get: (d) => fmtAgo(d.last_backup) },
-    ], rows, { sortBy: 1, onRow: (d) => (location.hash = "#/device/" + encodeURIComponent(d.name)), empty: devs.length ? "No devices match." : "No devices yet. Use Add device to add your first one." }));
-  };
-  filter.addEventListener("input", render);
-  render();
-
   // availability map: one tile per device, plus one per AP/switch a controller manages
   const map = h("div", { class: "availmap" });
   for (const d of devs) {
@@ -442,13 +559,25 @@ async function viewOverview() {
   const portMax = topPorts.length ? portTotal(topPorts[0]) : 0;
   const crit = alerts.filter((a) => a.severity === "critical").length;
 
+  // Top devices by traffic, each with its 24-hour sparkline (LibreNMS "Top Devices" widget).
+  const topDev = devs.filter((d) => d.traffic_bps > 0).sort((a, b) => b.traffic_bps - a.traffic_bps).slice(0, 6);
+  const topDevBox = h("div");
+  topDevBox.replaceChildren(topDev.length ? h("table", { class: "topdev" }, h("tbody", {}, ...topDev.map((d) => {
+    const cell = h("td", {});
+    api(`/devices/${encodeURIComponent(d.name)}/sparks?hours=24`).then((sp) => cell.replaceChildren(sparkline(sp.traffic, { label: d.name, fmt: fmtBps }))).catch(() => {});
+    return h("tr", {}, h("td", {}, h("a", { href: `#/device/${encodeURIComponent(d.name)}/Graphs/Traffic` }, d.name)), cell, h("td", { class: "num" }, fmtBps(d.traffic_bps)));
+  }))) : h("div", { class: "empty-note" }, "No traffic measured yet."));
   main().replaceChildren(
     h("div", { class: "grid tiles" },
       tile("Devices up", `${sum.up} / ${sum.devices}`, sum.down ? `${sum.down} down` : sum.pending ? `${sum.pending} not polled yet` : "all reachable"),
-      tile("Ports up", `${sum.ports_up} / ${sum.ports}`, `${ports.filter((p) => p.admin_up === false).length} disabled`),
+      tile("Ports up", `${sum.ports_up} / ${sum.ports}`, `${sum.ports_disabled} disabled`),
       tile("Managed APs & switches online", `${sum.managed_online} / ${sum.managed}`),
       tile("Clients", sum.clients),
       tile("Active alerts", alerts.length, alerts.length ? `${crit} critical, ${alerts.length - crit} warning` : "none", crit ? "alerting" : ""),
+    ),
+    h("div", { class: "grid two" },
+      h("div", { class: "card" }, h("div", { class: "toolbar" }, h("h2", {}, "Top devices by traffic"), h("span", { class: "spacer" }), h("span", { class: "muted small" }, "now · last 24 h")), topDevBox),
+      h("div", { class: "card" }, h("div", { class: "toolbar" }, h("h2", {}, "Device summary"), h("span", { class: "spacer" }), h("a", { href: "#/devices" }, "All devices")), deviceSummary(sum)),
     ),
     h("div", { class: "card" }, h("div", { class: "toolbar" }, h("h2", {}, "Availability map"), h("span", { class: "spacer" }),
       h("span", { class: "muted small" }, `${sum.up} up, ${sum.down} down, ${sum.pending} pending`)), map),
@@ -461,8 +590,8 @@ async function viewOverview() {
       h("div", { class: "card" }, h("div", { class: "toolbar" }, h("h2", {}, "Active alerts"), h("span", { class: "spacer" }), h("a", { href: "#/alerts" }, "All alerts")), alertsTable(alerts.slice(0, 10), true)),
       h("div", { class: "card" }, h("div", { class: "toolbar" }, h("h2", {}, "Recent events"), h("span", { class: "spacer" }), h("a", { href: "#/events" }, "Event log")), eventsTable(sum.events.slice(0, 8))),
     ),
-    h("div", { class: "card" }, h("div", { class: "toolbar" }, h("h2", {}, "Devices"), h("span", { class: "spacer" }), filter,
-      h("button", { class: "primary", type: "button", onclick: () => (location.hash = "#/devices/new") }, "Add device")), listBox),
+    h("div", { class: "card" }, h("div", { class: "toolbar" }, h("h2", {}, "Syslog"), h("span", { class: "spacer" }), h("a", { href: "#/syslog" }, "All syslog")),
+      slog.enabled ? syslogTable(slog.messages, true) : syslogOff(slog)),
     h("p", { class: "muted" }, "netctl " + sum.version),
   );
 }
@@ -891,8 +1020,10 @@ async function tabAlerts(d, body) {
 }
 
 async function tabLogs(d, body) {
-  const evs = await api(`/events?device=${encodeURIComponent(d.name)}&limit=500`);
-  body.replaceChildren(card(`Event log (${evs.length})`, eventsTable(evs, false)));
+  const [evs, slog] = await Promise.all([api(`/events?device=${encodeURIComponent(d.name)}&limit=500`), api(`/syslog?device=${encodeURIComponent(d.name)}&limit=500`)]);
+  body.replaceChildren(
+    card(`Syslog (${slog.messages.length})`, slog.enabled ? syslogTable(slog.messages, false) : syslogOff(slog)),
+    card(`Event log (${evs.length})`, eventsTable(evs, false)));
 }
 
 async function tabWireless(d, body) {
@@ -1389,6 +1520,8 @@ async function route() {
     else if (parts[0] === "device" && parts[1] && parts[2] === "edit") await viewDeviceForm(parts[1]);
     else if (parts[0] === "device" && parts[1]) await viewDevice(parts[1], parts[2], parts[3]);
     else if (parts[0] === "ports") await viewPorts();
+    else if (parts[0] === "devices") await viewDevices(parts[1] === "type" ? parts[2] : null);
+    else if (parts[0] === "syslog") await viewSyslog();
     else if (parts[0] === "alerts") await viewAlerts();
     else if (parts[0] === "topology") await viewTopology();
     else if (parts[0] === "backups") await viewBackups();

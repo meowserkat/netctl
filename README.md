@@ -25,7 +25,9 @@ knows. Actions try the vendor API first, then the SSH CLI, then SNMP SET.
 
 ## Features
 
-- **Dashboard:** devices up, ports up, managed APs and switches, clients and active alerts; an availability map; busiest devices, memory use and top ports by traffic; recent alerts and events; the device list with sortable columns.
+- **Dashboard:** devices up, ports up, managed APs and switches, clients and active alerts; top devices by traffic with sparklines; device summary (devices, ports, health); an availability map; busiest devices, memory use and top ports; recent alerts, events and syslog.
+- **Devices page:** grouped by type (network, firewall, wireless, server), filtered by status, OS, version, platform and location, as a basic or detailed list or as a wall of traffic, CPU, memory or temperature graphs.
+- **Syslog:** built-in receiver (`syslog_listen`), searchable Syslog page and per-device log.
 - **Device pages modelled on LibreNMS:** system details, overall traffic, port summary, 90-day availability, processors, memory pools, storage, temperature/fan/power sensors, PoE, alerts and events on one overview, with CPU, memory and traffic sparklines in the header.
 - **Tabs per device:** Graphs, Health, Ports, VLANs, Neighbours, Inventory, ARP, Wireless, Firewall, Alerts, Logs, Backups, Console (empty ones are hidden).
 - **Graphs** for traffic, packets, errors, CPU, memory, clients, availability and every sensor, from 6 hours to 2 years or any custom range. Raw samples are rolled up hourly and kept for 2 years.
@@ -38,7 +40,9 @@ knows. Actions try the vendor API first, then the SSH CLI, then SNMP SET.
 - Console: run commands, push configuration, or call any vendor API endpoint with the stored credentials.
 - Events (device/port/AP up and down, alerts, changes, backups) and an audit log of every action.
 
-Device overview, graphs and health:
+Devices page, device overview, graphs and health:
+
+![Devices](docs/devices.png)
 
 ![Device overview](docs/device.png)
 ![Graphs](docs/graphs.png)
@@ -136,6 +140,7 @@ src/config.rs          inventory and policy
 src/crypto.rs          AES-256-GCM secret encryption, master key
 src/secrets.rs         sealing and masking secrets for the dashboard
 src/engine.rs          poller, backup scheduler, audit
+src/syslog.rs          syslog receiver and parser
 src/alerts.rs          built-in alert rules
 src/store.rs           SQLite storage, rates, hourly rollups, availability, retention
 src/snmp.rs            SNMP collector

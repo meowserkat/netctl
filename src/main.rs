@@ -10,6 +10,7 @@ mod model;
 mod snmp;
 mod ssh;
 mod store;
+mod syslog;
 mod web;
 
 use anyhow::{Context, Result, bail};

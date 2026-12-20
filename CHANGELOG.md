@@ -6,6 +6,25 @@ and **Known limitations** so nothing is undocumented.
 
 ---
 
+## 0.0.5 — 2026-12-20
+
+### Added
+- **Syslog receiver** (like LibreNMS syslog): set `syslog_listen = "0.0.0.0:514"` under `[server]` and point devices at netctl. Messages are matched to devices by source address and parsed (RFC 3164, RFC 5424, and Cisco `%FACILITY-SEVERITY-MNEMONIC`). They appear on a new Syslog page (search, level and device filters), in a dashboard widget, and on each device's Logs tab. They are kept for `retention_days`.
+- **Devices page** modelled on LibreNMS's device list:
+  - Groups: Network, Firewall, Wireless and Server.
+  - Filters: status, OS, version, platform and location.
+  - Basic and Detail lists. Detail shows a status stripe, hostname, ports/sensors/clients, platform, OS and version, up or down time, location, current traffic, alert count and action buttons.
+  - Graph views with a 24-hour graph per device: Bits, CPU, Memory and Temperature.
+- **Dashboard widgets:**
+  - Top devices by traffic, with 24-hour sparklines.
+  - Device summary: devices, ports and health, split into up, down, disabled and total.
+  - The device table moved to the Devices page.
+
+### Fixed
+- **TP-Link (Omada/JetStream) switches over SSH** failed with "timed out waiting for prompt". netctl now presses Enter as a carriage return, which these CLIs need and every other CLI accepts. It also no longer requires a clean first prompt; these switches print a log line glued to it ("SG2210XMP-M2>#2026-12-19 … Login the CLI …").
+- Test connection shows each result on its own line.
+- Testing a saved device with blank secret fields now uses its stored credentials, for devices from `netctl.toml` too.
+
 ## 0.0.4 — 2026-12-20
 
 ### Fixed

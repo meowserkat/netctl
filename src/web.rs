@@ -64,6 +64,7 @@ pub fn router(state: AppState) -> Router {
         .route("/devices/{name}/sparks", get(sparks))
         .route("/ports", get(all_ports))
         .route("/alerts", get(alerts))
+        .route("/syslog", get(syslog))
         .route("/devices/{name}/actions", post(action))
         .route("/devices/{name}/backups", get(device_backups).post(backup_now))
         .route("/backups", get(all_backups))
@@ -127,7 +128,20 @@ fn device_row(st: &AppState, name: &str) -> anyhow::Result<Value> {
     let snap = s.as_ref().and_then(|s| s.snapshot.as_ref());
     let ports_up = snap.map(|s| s.interfaces.iter().filter(|i| i.oper_up == Some(true)).count());
     let ports = snap.map(|s| s.interfaces.len());
+    let traffic_bps = match snap {
+        Some(sn) if s.as_ref().is_some_and(|s| s.ok) => {
+            let rates = st.engine.store.current_rates(name)?;
+            Some(traffic_ports(sn).iter().filter_map(|p| rates.get(p)).map(|r| r.in_bps + r.out_bps).sum::<f64>())
+        }
+        _ => None,
+    };
     Ok(json!({
+        "traffic_bps": traffic_bps,
+        "sensors": snap.map(|s| s.sensors.len()),
+        "sensors_alert": snap.map(|s| s.sensors.iter().filter(|x| x.status == "warning" || x.status == "critical").count()),
+        "vlans": snap.map(|s| s.vlans.len()),
+        "last_up": st.engine.store.last_up(name)?,
+        "alerts": st.engine.store.alerts(Some(name))?.len(),
         "name": name,
         "kind": node.cfg.kind,
         "host": node.cfg.host,
@@ -153,25 +167,43 @@ async fn summary(State(st): State<AppState>) -> Res {
     let mut down = 0;
     let mut pending = 0;
     let (mut ports, mut ports_up, mut managed, mut managed_on, mut clients) = (0, 0, 0, 0, 0);
+    let (mut ports_down, mut ports_disabled, mut sensors, mut sensors_ok, mut sensors_alert) = (0, 0, 0, 0, 0);
     for name in st.engine.names() {
-        match st.engine.store.state(&name)? {
+        let s = st.engine.store.state(&name)?;
+        match &s {
             None => pending += 1,
             Some(s) if !s.ok => down += 1,
-            Some(s) => {
-                up += 1;
-                if let Some(sn) = s.snapshot {
-                    ports += sn.interfaces.len();
-                    ports_up += sn.interfaces.iter().filter(|i| i.oper_up == Some(true)).count();
-                    managed += sn.managed.len();
-                    managed_on += sn.managed.iter().filter(|m| m.online == Some(true)).count();
-                    clients += sn.clients.len();
+            Some(_) => up += 1,
+        }
+        let reachable = s.as_ref().is_some_and(|s| s.ok);
+        if let Some(sn) = s.and_then(|s| s.snapshot) {
+            ports += sn.interfaces.len();
+            for i in &sn.interfaces {
+                // Ports of an unreachable device count as down, as in LibreNMS.
+                if i.admin_up == Some(false) {
+                    ports_disabled += 1;
+                } else if reachable && i.oper_up == Some(true) {
+                    ports_up += 1;
+                } else {
+                    ports_down += 1;
                 }
+            }
+            sensors += sn.sensors.len();
+            sensors_ok += sn.sensors.iter().filter(|x| x.status == "ok").count();
+            sensors_alert += sn.sensors.iter().filter(|x| x.status == "warning" || x.status == "critical").count();
+            if reachable {
+                managed += sn.managed.len();
+                managed_on += sn.managed.iter().filter(|m| m.online == Some(true)).count();
+                clients += sn.clients.len();
             }
         }
     }
     ok(json!({
         "devices": st.engine.names().len(), "up": up, "down": down, "pending": pending,
-        "ports": ports, "ports_up": ports_up, "managed": managed, "managed_online": managed_on,
+        "ports": ports, "ports_up": ports_up, "ports_down": ports_down, "ports_disabled": ports_disabled,
+        "sensors": sensors, "sensors_ok": sensors_ok, "sensors_alert": sensors_alert,
+        "syslog": st.engine.cfg.server.syslog_listen.is_some(),
+        "managed": managed, "managed_online": managed_on,
         "clients": clients, "version": env!("CARGO_PKG_VERSION"),
         "alerts_critical": active_alerts(&st)?.iter().filter(|a| a.severity == "critical").count(),
         "alerts_warning": active_alerts(&st)?.iter().filter(|a| a.severity != "critical").count(),
@@ -421,6 +453,20 @@ fn put_rates(v: &mut Value, r: &crate::store::RatePoint) {
 fn active_alerts(st: &AppState) -> anyhow::Result<Vec<crate::store::ActiveAlert>> {
     let names: std::collections::BTreeSet<String> = st.engine.names().into_iter().collect();
     Ok(st.engine.store.alerts(None)?.into_iter().filter(|a| names.contains(&a.device)).collect())
+}
+
+#[derive(Deserialize)]
+struct SyslogQ {
+    device: Option<String>,
+    q: Option<String>,
+    /// Show this severity and worse (0 emergency … 7 debug).
+    level: Option<u8>,
+    limit: Option<i64>,
+}
+
+async fn syslog(State(st): State<AppState>, Query(q): Query<SyslogQ>) -> Res {
+    let rows = st.engine.store.syslog(q.device.as_deref(), q.level.unwrap_or(7).min(7), q.q.as_deref(), q.limit.unwrap_or(200).clamp(1, 5000))?;
+    ok(json!({ "enabled": st.engine.cfg.server.syslog_listen.is_some(), "listen": st.engine.cfg.server.syslog_listen, "messages": rows }))
 }
 
 async fn alerts(State(st): State<AppState>) -> Res {

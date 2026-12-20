@@ -29,6 +29,8 @@ pub struct ServerConfig {
     /// unset the server refuses to start unless `allow_no_auth = true`.
     pub api_token_env: String,
     pub allow_no_auth: bool,
+    /// UDP address for the syslog receiver, e.g. "0.0.0.0:514". Off when unset.
+    pub syslog_listen: Option<String>,
     #[serde(default)]
     pub backup: BackupPolicy,
 }
@@ -68,6 +70,7 @@ impl Default for ServerConfig {
             history_days: 730,
             api_token_env: "NETCTL_TOKEN".into(),
             allow_no_auth: false,
+            syslog_listen: None,
             backup: BackupPolicy::default(),
         }
     }

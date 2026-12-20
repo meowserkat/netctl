@@ -328,36 +328,41 @@ impl SshTarget {
     }
 
     /// Open an interactive CLI, prepare it (paging, enable) and return a session.
+    /// Lines are ended with CR, the Enter key a terminal sends: some CLIs (TP-Link
+    /// JetStream) ignore a bare LF, and every PTY turns CR into a newline.
     pub async fn cli(&self, dialect: Dialect) -> Result<Cli> {
         let h = self.connect().await?;
         let ch = h.channel_open_session().await?;
         ch.request_pty(false, "vt100", 511, 200, 0, 0, &[]).await?;
         ch.request_shell(false).await?;
         let mut cli = Cli { _handle: h, ch, buf: String::new(), timeout: self.timeout() };
-        cli.read_until_prompt().await.context("waiting for initial prompt")?;
-        // Login banners can contain lines that look like prompts. Let the banner finish,
-        // then ask for a fresh prompt so the privilege check below sees the real one.
+        // Some switches glue a log message onto the first prompt ("sw>#2026-... Login the
+        // CLI ..."), so a missing first prompt is not fatal. Login banners can also contain
+        // lines that look like prompts. Let the output finish, then press Enter and use the
+        // fresh prompt for the privilege check below.
+        let first = cli.timeout.min(Duration::from_secs(5));
+        let _ = tokio::time::timeout(first, cli.read_until_prompt()).await;
         cli.settle().await;
-        cli.write("\n").await?;
+        cli.write("\r").await?;
         cli.read_until_prompt().await.context("waiting for prompt after login")?;
         // A user at privilege 15 lands on "#" and needs no enable.
         if dialect.needs_enable() && cli.last_prompt().ends_with('>') {
-            cli.write("enable\n").await?;
+            cli.write("enable\r").await?;
             let enable_pw = self.cfg.enable_password.as_ref().map(|s| s.resolve()).transpose()?;
             let out = match cli.read_until(&[&PASSWORD_RE, &PROMPT_RE]).await {
                 Ok(o) => o,
                 // Some devices print nothing after a no-op enable; poke for a prompt.
                 Err(_) => {
-                    cli.write("\n").await?;
+                    cli.write("\r").await?;
                     cli.read_until(&[&PASSWORD_RE, &PROMPT_RE]).await.context("no prompt after \"enable\"")?
                 }
             };
             if PASSWORD_RE.is_match(last_line(&out)) {
                 let Some(pw) = enable_pw else {
-                    cli.write("\x03\n").await?;
+                    cli.write("\x03\r").await?;
                     bail!("the device asks for an enable password; set one in the device's SSH settings, or give the user privilege 15");
                 };
-                cli.write(&format!("{pw}\n")).await?;
+                cli.write(&format!("{pw}\r")).await?;
                 cli.read_until_prompt().await?;
             }
             if cli.last_prompt().ends_with('>') {
@@ -400,12 +405,12 @@ static MORE_RE: LazyLock<Regex> = LazyLock::new(|| {
 /// Confirmation prompts answered automatically, with the answer to send.
 static CONFIRMS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
     vec![
-        (Regex::new(r"(?i)\[confirm\]\s*$").unwrap(), "\n"),
-        (Regex::new(r"(?i)save\?\s*\[yes/no\]:\s*$").unwrap(), "no\n"),
-        (Regex::new(r"(?i)\(y/n\)\??\s*$").unwrap(), "y\n"),
-        (Regex::new(r"(?i)\[y/n\]:?\s*$").unwrap(), "y\n"),
-        (Regex::new(r"(?i)destination filename \[.*\]\?\s*$").unwrap(), "\n"),
-        (Regex::new(r"(?i)continue\?\s*\[yes/no\]:?\s*$").unwrap(), "yes\n"),
+        (Regex::new(r"(?i)\[confirm\]\s*$").unwrap(), "\r"),
+        (Regex::new(r"(?i)save\?\s*\[yes/no\]:\s*$").unwrap(), "no\r"),
+        (Regex::new(r"(?i)\(y/n\)\??\s*$").unwrap(), "y\r"),
+        (Regex::new(r"(?i)\[y/n\]:?\s*$").unwrap(), "y\r"),
+        (Regex::new(r"(?i)destination filename \[.*\]\?\s*$").unwrap(), "\r"),
+        (Regex::new(r"(?i)continue\?\s*\[yes/no\]:?\s*$").unwrap(), "yes\r"),
     ]
 });
 static ANSI_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b[=>]|\x08").unwrap());
@@ -482,7 +487,7 @@ impl Cli {
 
     /// Send one command and return its output without the echoed command and prompt.
     pub async fn send(&mut self, cmd: &str) -> Result<String> {
-        self.write(&format!("{cmd}\n")).await?;
+        self.write(&format!("{cmd}\r")).await?;
         let raw = self.read_until_prompt().await?;
         let mut lines: Vec<&str> = raw.lines().collect();
         if lines.first().is_some_and(|l| l.contains(cmd.trim())) {
@@ -510,7 +515,7 @@ impl Cli {
 
     /// Fire a command that drops the session (reload / reboot).
     pub async fn send_and_drop(&mut self, cmd: &str) -> Result<String> {
-        self.write(&format!("{cmd}\n")).await?;
+        self.write(&format!("{cmd}\r")).await?;
         let out = tokio::time::timeout(Duration::from_secs(15), self.read_until_prompt())
             .await
             .unwrap_or_else(|_| Ok(String::new()))
