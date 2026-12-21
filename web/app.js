@@ -89,7 +89,7 @@ const fmtSensor = (x) => x.value == null ? (x.state || "–") : (Math.round(x.va
 const fmtSpeed = (m) => (m == null || m === 0 ? "–" : m >= 1000 ? m / 1000 + "G" : m + "M");
 const KIND = {
   cisco_ios: "Cisco IOS", fortigate: "FortiGate", opnsense: "OPNsense", omada: "Omada controller",
-  tplink_switch: "TP-Link switch", tplink_ap: "TP-Link AP", aruba_instant: "Aruba Instant", snmp: "SNMP device",
+  tplink_switch: "TP-Link switch", tplink_ap: "TP-Link AP", aruba_instant: "Aruba Instant", proxmox: "Proxmox VE", snmp: "SNMP device",
 };
 
 function status(st, label) {
@@ -188,6 +188,7 @@ const cliPre = (text) => { const p = h("pre", { class: "output cli" }); p.append
 
 // One-click commands for the console, per device type.
 const QUICK_CMDS = {
+  proxmox: ["pveversion -v", "qm list", "pct list", "pvecm status", "pvesm status", "ip -br addr", "zpool status", "journalctl -n 50 --no-pager"],
   cisco_ios: ["show ip interface brief", "show interfaces status", "show version", "show vlan brief", "show mac address-table", "show cdp neighbors", "show lldp neighbors", "show logging", "show running-config"],
   tplink_switch: ["show interface status", "show system-info", "show vlan", "show mac address-table all", "show lldp neighbor-information", "show cpu-utilization", "show memory-utilization", "show logging buffer", "show running-config"],
   fortigate: ["get system status", "get system interface physical", "get router info routing-table all", "diagnose sys top 1 1", "get system arp", "show firewall policy"],
@@ -236,6 +237,16 @@ function sortable(box, storeKey) {
     });
     el.prepend(handle);
   }
+}
+
+// Masonry flow for a CSS grid: each child spans as many 4px rows as its height needs, and
+// "dense" placement fills the holes, so short widgets tuck under short ones with no gaps.
+function masonry(box) {
+  const ROW = 4, GAP = 16;
+  const fit = (el) => { el.style.gridRowEnd = "span " + Math.max(1, Math.ceil((el.getBoundingClientRect().height + GAP) / ROW)); };
+  const ro = new ResizeObserver((entries) => entries.forEach((e) => fit(e.target)));
+  [...box.children].forEach((el) => ro.observe(el));
+  box.classList.add("masonry");
 }
 
 // Column chooser for tables: returns the visible columns and a control to change them.
@@ -499,7 +510,7 @@ function showLogin() {
 }
 
 // ---- device groups, as in LibreNMS's Devices menu
-const KIND_TYPE = { cisco_ios: "Network", tplink_switch: "Network", fortigate: "Firewall", opnsense: "Firewall", omada: "Wireless", tplink_ap: "Wireless", aruba_instant: "Wireless", snmp: "Server" };
+const KIND_TYPE = { cisco_ios: "Network", tplink_switch: "Network", fortigate: "Firewall", opnsense: "Firewall", omada: "Wireless", proxmox: "Server", tplink_ap: "Wireless", aruba_instant: "Wireless", snmp: "Server" };
 const DEVICE_TYPES = ["Network", "Firewall", "Wireless", "Server"];
 const devState = (d) => (d.status === "up" ? ((d.warnings || []).length || d.alerts ? "warn" : "up") : d.status);
 const upDown = (d) => {
@@ -661,7 +672,8 @@ async function viewOverview() {
   const portTotal = (p) => (p.in_bps || 0) + (p.out_bps || 0);
   const topPorts = withLabel(ports.filter((p) => portTotal(p) > 0 && !["loopback", "virtual", "tunnel"].includes(p.if_type)).sort((a, b) => portTotal(b) - portTotal(a)).slice(0, 8), (p) => `${p.device} ${p.name}` + (p.description ? ` (${p.description})` : ""));
   const portMax = topPorts.length ? portTotal(topPorts[0]) : 0;
-  const crit = alerts.filter((a) => a.severity === "critical").length;
+  const active = unacked(alerts);
+  const crit = active.filter((a) => a.severity === "critical").length;
 
   // Top devices by traffic, each with its 24-hour sparkline (LibreNMS "Top Devices" widget).
   const topDev = devs.filter((d) => d.traffic_bps > 0).sort((a, b) => b.traffic_bps - a.traffic_bps).slice(0, 6);
@@ -676,7 +688,7 @@ async function viewOverview() {
     tile("ports", "Ports up", `${sum.ports_up} / ${sum.ports}`, `${sum.ports_disabled} disabled`),
     tile("managed", "Managed APs & switches online", `${sum.managed_online} / ${sum.managed}`),
     tile("clients", "Clients", sum.clients),
-    tile("alerts", "Active alerts", alerts.length, alerts.length ? `${crit} critical, ${alerts.length - crit} warning` : "none", crit ? "alerting" : ""),
+    tile("alerts", "Active alerts", active.length, (active.length ? `${crit} critical, ${active.length - crit} warning` : "none") + (alerts.length > active.length ? ` · ${alerts.length - active.length} acknowledged` : ""), crit ? "alerting" : ""),
   );
   // Every widget is one card in a single grid, so any of them can be dragged anywhere.
   const widget = (key, title, size, head, ...kids) => h("div", { class: "card widget" + (size ? " " + size : ""), "data-key": key, "data-title": title },
@@ -688,12 +700,13 @@ async function viewOverview() {
     widget("cpu", "Busiest devices (CPU)", "", [], top(topCpu, (d) => d.facts.cpu_pct, fmtPct, (d) => "#/device/" + encodeURIComponent(d.name))),
     widget("mem", "Memory use", "", [], top(topMem, (d) => d.facts.mem_pct, fmtPct, (d) => "#/device/" + encodeURIComponent(d.name))),
     widget("topports", "Top ports by traffic", "", [], top(topPorts, portTotal, fmtBps, (p) => `#/device/${encodeURIComponent(p.device)}/Ports/${encodeURIComponent(p.name)}`, portMax)),
-    widget("alerts", "Active alerts", "", [h("a", { href: "#/alerts" }, "All alerts")], alertsTable(alerts.slice(0, 10), true)),
+    widget("alerts", "Active alerts", "", [h("a", { href: "#/alerts" }, "All alerts")], alertsTable(active.slice(0, 10), true, { compact: true })),
     widget("events", "Recent events", "", [h("a", { href: "#/events" }, "Event log")], eventsTable(sum.events.slice(0, 8))),
     widget("syslog", "Syslog", "wide", [h("a", { href: "#/syslog" }, "All syslog")], slog.enabled ? syslogTable(slog.messages, true) : syslogOff(slog)),
   );
   sortable(tiles, "netctl.dash.tiles");
   sortable(dash, "netctl.dash.widgets");
+  masonry(dash);
   const reset = h("button", { type: "button", class: "small ghost", onclick: () => { localStorage.removeItem("netctl.dash.tiles"); localStorage.removeItem("netctl.dash.widgets"); viewOverview(); } }, "Reset layout");
   main().replaceChildren(tiles, dash,
     h("p", { class: "muted toolbar" }, "netctl " + sum.version, h("span", { class: "spacer" }), h("span", { class: "small" }, "Drag the ⠿ handle on a tile or widget to move it. The layout is remembered in this browser."), reset),
@@ -709,12 +722,27 @@ function eventsTable(evs, showDevice = true) {
   ], evs, { empty: "No events yet." });
 }
 
-function alertsTable(list, showDevice) {
+// Acknowledged alerts stay listed (greyed, with who and why) but no longer count as active.
+const unacked = (list) => (list || []).filter((a) => !a.ack_ts);
+async function ackAlert(a, ack) {
+  let note = "";
+  if (ack) {
+    const v = await modal(`Acknowledge alert on ${a.device}?`, [
+      { text: `"${a.message}" will leave the active alerts until it clears. If it comes back, or a warning turns critical, it shows up again.` },
+      { name: "note", label: "Note (optional)", placeholder: "e.g. disk cleanup scheduled Friday" }], "Acknowledge");
+    if (!v) return;
+    note = v.note;
+  }
+  try { await post("/alerts/ack", { device: a.device, key: a.key, ack, note }); toast(ack ? "Alert acknowledged" : "Acknowledgement removed"); route(); }
+  catch (e) { toast(e.message, true); }
+}
+function alertsTable(list, showDevice, { actions = true, compact = false } = {}) {
   return table([
-    { label: "Severity", sort: (a) => (a.severity === "critical" ? 0 : 1), get: (a) => h("span", { class: "sev " + a.severity }, a.severity) },
+    { label: "Severity", sort: (a) => (a.ack_ts ? 2 : a.severity === "critical" ? 0 : 1), get: (a) => h("span", { class: "sev " + (a.ack_ts ? "acked" : a.severity) }, a.ack_ts ? `${a.severity}, acked` : a.severity) },
     ...(showDevice ? [{ label: "Device", sort: (a) => a.device, get: (a) => h("a", { href: `#/device/${encodeURIComponent(a.device)}/Alerts` }, a.device) }] : []),
-    { label: "Alert", get: (a) => a.message },
+    { label: "Alert", get: (a) => a.ack_ts ? h("div", {}, a.message, h("div", { class: "muted small" }, `Acknowledged ${fmtAgo(a.ack_ts)} by ${a.ack_by || "web"}` + (a.ack_note ? `: ${a.ack_note}` : ""))) : a.message },
     { label: "Since", sort: (a) => a.since, get: (a) => h("span", { title: fmtTime(a.since) }, fmtAgo(a.since)) },
+    ...(actions ? [{ label: "", get: (a) => h("button", { type: "button", class: "small", onclick: (e) => { e.stopPropagation(); ackAlert(a, !a.ack_ts); } }, a.ack_ts ? "Unacknowledge" : compact ? "Ack…" : "Acknowledge…") }] : []),
   ], list, { empty: "No active alerts." });
 }
 
@@ -730,6 +758,7 @@ function deviceTabsFor(d) {
     ["Neighbours", has("neighbors")],
     ["Inventory", has("inventory")],
     ["ARP", has("arp")],
+    ["VMs", has("guests") || d.kind === "proxmox"],
     ["Wireless", has("managed_devices") || has("client_list")],
     ["Firewall", has("firewall_rules") || d.kind === "fortigate" || d.kind === "opnsense"],
     ["Alerts", true],
@@ -753,7 +782,7 @@ async function viewDevice(name, tab, sub) {
     h("div", { class: "toolbar" },
       h("h1", {}, d.name), status(d.status),
       h("span", { class: "badge" }, KIND[d.kind] || d.kind),
-      ...(d.alerts || []).length ? [h("a", { class: "badge alert", href: `#/device/${encodeURIComponent(name)}/Alerts` }, `${d.alerts.length} alert${d.alerts.length > 1 ? "s" : ""}`)] : [],
+      ...unacked(d.alerts).length ? [h("a", { class: "badge alert", href: `#/device/${encodeURIComponent(name)}/Alerts` }, `${unacked(d.alerts).length} alert${unacked(d.alerts).length > 1 ? "s" : ""}`)] : [],
       h("span", { class: "spacer" }),
       h("button", { type: "button", onclick: async (e) => { e.target.disabled = true; try { await post(`/devices/${encodeURIComponent(name)}/poll`); toast("Polled " + name); route(); } catch (err) { toast(err.message, true); } finally { e.target.disabled = false; } } }, "Poll now"),
       h("button", { type: "button", onclick: () => (location.hash = `#/device/${encodeURIComponent(name)}/edit`) }, d.editable ? "Edit…" : "Settings"),
@@ -774,7 +803,7 @@ async function viewDevice(name, tab, sub) {
   const body = h("div");
   main().replaceChildren(head, tabs, body);
   const fn = { Overview: tabOverview, Graphs: tabGraphs, Health: tabHealth, Ports: tabPorts, VLANs: tabVlans, Neighbours: tabNeighbors, Inventory: tabInventory, ARP: tabArp,
-    Wireless: tabWireless, Firewall: tabFirewall, Alerts: tabAlerts, Syslog: tabSyslog, Logs: tabLogs, Backups: tabBackups, Console: tabConsole }[tab];
+    VMs: tabGuests, Wireless: tabWireless, Firewall: tabFirewall, Alerts: tabAlerts, Syslog: tabSyslog, Logs: tabLogs, Backups: tabBackups, Console: tabConsole }[tab];
   await fn(d, body, sub, sp);
 }
 
@@ -898,7 +927,7 @@ async function tabOverview(d, body) {
   );
   const procs = d.processors || [], pools = d.mempools || [], disks = d.storage || [];
   const right = h("div", {},
-    (d.alerts || []).length ? card(h("div", { class: "toolbar" }, h("h2", {}, "Active alerts")), alertsTable(d.alerts, false)) : null,
+    unacked(d.alerts).length ? card(h("div", { class: "toolbar" }, h("h2", {}, "Active alerts")), alertsTable(unacked(d.alerts), false)) : null,
     card(h("div", { class: "toolbar" }, h("h2", {}, "Processors"), h("span", { class: "spacer" }), h("span", { class: "muted" }, f.cpu_pct != null ? `average ${fmtPct(f.cpu_pct)}` : "")),
       cpuBox, ...procs.map((p) => usageBar(p.name, p.load_pct))),
     card(h("div", { class: "toolbar" }, h("h2", {}, "Memory"), h("span", { class: "spacer" }), h("span", { class: "muted" }, f.mem_pct != null ? `${fmtPct(f.mem_pct)} used` : "")),
@@ -1129,7 +1158,8 @@ async function tabArp(d, body) {
 
 async function tabAlerts(d, body) {
   body.replaceChildren(
-    card("Active alerts", alertsTable(d.alerts || [], false)),
+    card("Active alerts", alertsTable(unacked(d.alerts), false)),
+    ...((d.alerts || []).some((a) => a.ack_ts) ? [card("Acknowledged", alertsTable(d.alerts.filter((a) => a.ack_ts), false))] : []),
     card("Alert rules", h("p", { class: "muted" }, "Built-in rules, checked on every poll: device unreachable; a processor at 90% or more; a memory pool at 90% or more; storage at 90% (warning) or 95% (critical); a sensor reporting warning or critical; a managed AP or switch offline; PoE draw at 90% of the budget. Each alert writes an event when it starts and when it clears.")),
   );
 }
@@ -1154,6 +1184,53 @@ async function tabSyslog(d, body) {
   body.replaceChildren(
     card(h("div", { class: "toolbar" }, h("h2", {}, "Device log buffer"), h("span", { class: "spacer" }), readBtn), bufBox),
     card(`Syslog received (${slog.messages.length})`, slog.enabled ? syslogTable(slog.messages, false) : syslogOff(slog)));
+}
+
+// Proxmox guests: every VM and container with its state, load and power controls.
+async function tabGuests(d, body) {
+  const all = d.guests || [];
+  const list = h("div");
+  const power = async (g, op) => {
+    const label = { start: "Start", shutdown: "Shut down", stop: "Stop (power off)", reboot: "Reboot" }[op];
+    if (op !== "start" && !(await confirmBox(`${label} ${g.kind.toLowerCase()} ${g.id} (${g.name})?`, op === "stop" ? "This cuts power to the guest without a clean shutdown." : "Anything running on it will be interrupted.", label))) return;
+    try {
+      const r = await post(`/devices/${encodeURIComponent(d.name)}/actions`, { type: "guest_power", id: g.id, op });
+      toast(r.ok === false ? r.output : `${label}: ${g.name} (task started)`, r.ok === false);
+      setTimeout(() => post(`/devices/${encodeURIComponent(d.name)}/poll`).then(route).catch(() => {}), 4000);
+    } catch (e) { toast(e.message, true); }
+  };
+  const btn = (g, op, text) => h("button", { type: "button", class: "small" + (op === "stop" ? " danger" : ""), onclick: (e) => { e.stopPropagation(); power(g, op); } }, text);
+  const cols = [
+    { label: "ID", num: true, sort: (g) => g.id, get: (g) => g.id },
+    { label: "Name", fixed: true, sort: (g) => g.name, get: (g) => g.name },
+    { label: "Type", sort: (g) => g.kind, get: (g) => g.kind },
+    { label: "Node", sort: (g) => g.node, get: (g) => g.node },
+    { label: "Status", sort: (g) => g.status, get: (g) => g.template ? status("pending", "template") : status(g.status === "running" ? "up" : g.status === "stopped" ? "down" : "warn", g.status) },
+    { label: "CPU", num: true, sort: (g) => g.cpu_pct, get: (g) => g.status === "running" && g.cpu_pct != null ? `${fmtPct(g.cpu_pct)} of ${g.cpus}` : null },
+    { label: "Memory", num: true, sort: (g) => g.mem_used, get: (g) => g.mem_total ? (g.status === "running" ? `${fmtBytes(g.mem_used)} / ${fmtBytes(g.mem_total)}` : fmtBytes(g.mem_total)) : null },
+    { label: "Disk", num: true, sort: (g) => g.disk_total, get: (g) => (g.disk_total ? fmtBytes(g.disk_total) : null) },
+    { label: "Uptime", num: true, sort: (g) => g.uptime_secs, get: (g) => (g.uptime_secs ? fmtUptime(g.uptime_secs) : null) },
+    { label: "Net in/out", num: true, sort: (g) => (g.net_in || 0) + (g.net_out || 0), get: (g) => (g.net_in == null ? null : `${fmtBytes(g.net_in)} / ${fmtBytes(g.net_out)}`) },
+    { label: "Tags", sort: (g) => g.tags, get: (g) => g.tags },
+    { label: "", fixed: true, get: (g) => g.template ? null : h("span", { class: "acts" }, ...(g.status === "running"
+      ? [btn(g, "shutdown", "Shut down"), btn(g, "reboot", "Reboot"), btn(g, "stop", "Stop")]
+      : [btn(g, "start", "Start")])) },
+  ];
+  const cc = columnChooser(cols, "netctl.guests.cols", () => render(), ["Disk", "Tags"]);
+  const filter = h("input", { type: "search", placeholder: "Filter VMs…" });
+  const state = h("select", {}, ...["All", "Running", "Stopped"].map((o) => h("option", {}, o)));
+  const render = () => {
+    const q = filter.value.toLowerCase(), st = state.value.toLowerCase();
+    list.replaceChildren(table(cc.visible(), all.filter((g) => (!q || [g.id, g.name, g.node, g.tags].join(" ").toLowerCase().includes(q)) && (st === "all" || g.status === st)),
+      { sortBy: 0, empty: all.length ? "No VMs match." : "No VMs or containers reported (needs the Proxmox API token)." }));
+  };
+  filter.addEventListener("input", render);
+  state.addEventListener("change", render);
+  render();
+  const running = all.filter((g) => g.status === "running").length;
+  body.replaceChildren(h("div", { class: "card" },
+    h("div", { class: "toolbar" }, h("h2", {}, `VMs and containers (${running} running of ${all.length})`), h("span", { class: "spacer" }), state, filter, cc.control),
+    h("p", { class: "muted" }, "Shut down asks the guest OS to stop cleanly; Stop powers it off. Net in/out counts bytes since the guest started."), list));
 }
 
 async function tabWireless(d, body) {
@@ -1332,6 +1409,7 @@ const KIND_HELP = {
   omada: "Omada Open API app (Global › Settings › Platform Integration › Open API).",
   tplink_switch: "SNMP for monitoring, SSH (JetStream CLI) for control. Many models need legacy SSH algorithms.",
   tplink_ap: "SNMP for monitoring, SSH for commands.",
+  proxmox: "API token (Datacenter › Permissions › API Tokens) as user@realm!tokenid=secret, PVEAuditor role to monitor, plus VM.PowerMgmt to start and stop guests. SSH optional for commands; SNMP optional for interface graphs.",
   aruba_instant: "REST API on the virtual controller (allow-rest-api, port 4343); SSH for configuration changes.",
   snmp: "Monitoring over SNMP; port enable/disable needs a write community.",
 };
@@ -1431,13 +1509,14 @@ async function viewDeviceForm(name) {
     help.textContent = KIND_HELP[k] || "";
     sshCard.hidden = k === "omada";
     omadaCard.hidden = k !== "omada";
-    apiCard.hidden = !["fortigate", "opnsense", "aruba_instant", "cisco_ios"].includes(k);
-    show("api_token", k === "fortigate");
+    apiCard.hidden = !["fortigate", "opnsense", "aruba_instant", "cisco_ios", "proxmox"].includes(k);
+    show("api_token", k === "fortigate" || k === "proxmox");
+    el.api_token.closest(".fld").querySelector("label").textContent = k === "proxmox" ? "Proxmox API token (user@realm!tokenid=secret)" : "FortiGate REST API token";
     show("api_key", k === "opnsense"); show("api_secret", k === "opnsense");
     show("api_username", k === "aruba_instant"); show("api_password", k === "aruba_instant");
     show("restconf", k === "cisco_ios");
     show("ssh_enable", ["cisco_ios", "tplink_switch"].includes(k));
-    show("api_port", ["fortigate", "opnsense", "aruba_instant", "cisco_ios"].includes(k));
+    show("api_port", ["fortigate", "opnsense", "aruba_instant", "cisco_ios", "proxmox"].includes(k));
     show("verify_tls", k !== "snmp" && k !== "tplink_ap" && k !== "tplink_switch");
     const v = el.snmp_version.value;
     for (const key of ["snmp_port", "snmp_community", "snmp_write"]) show(key, v === "1" || v === "2c" || (key === "snmp_port" && v === "3"));
@@ -1469,7 +1548,7 @@ async function viewDeviceForm(name) {
       if (v === "3") Object.assign(d.snmp, { v3_user: el.v3_user.value.trim(), v3_auth_protocol: el.v3_auth_protocol.value, v3_auth_password: sec(el.v3_auth_password), v3_priv_protocol: el.v3_priv_protocol.value, v3_priv_password: sec(el.v3_priv_password) });
       else Object.assign(d.snmp, { community: sec(el.snmp_community), write_community: sec(el.snmp_write) });
     }
-    if (k === "fortigate") d.api_token = sec(el.api_token);
+    if (k === "fortigate" || k === "proxmox") d.api_token = sec(el.api_token);
     if (k === "opnsense") { d.api_key = sec(el.api_key); d.api_secret = sec(el.api_secret); }
     if (k === "aruba_instant") { if (el.api_username.value.trim()) d.api_username = el.api_username.value.trim(); d.api_password = sec(el.api_password); }
     if (k === "omada") d.omada = { base_url: el.om_base.value.trim(), omadac_id: el.om_id.value.trim(), client_id: el.om_client.value.trim(), client_secret: sec(el.om_secret), sites: list(el.om_sites.value) };
@@ -1626,7 +1705,9 @@ async function viewPorts() {
 async function viewAlerts() {
   setNav("alerts");
   const list = await api("/alerts");
-  main().replaceChildren(card(`Active alerts (${list.length})`, alertsTable(list, true)),
+  const acked = list.filter((a) => a.ack_ts);
+  main().replaceChildren(card(`Active alerts (${unacked(list).length})`, alertsTable(unacked(list), true)),
+    ...(acked.length ? [card(`Acknowledged (${acked.length})`, h("p", { class: "muted" }, "Hidden from active alerts and counts until they clear. If one comes back, or a warning turns critical, it is active again."), alertsTable(acked, true))] : []),
     h("p", { class: "muted" }, "Alerts are raised and cleared on each poll. Their history is in the event log."));
 }
 

@@ -65,6 +65,7 @@ pub fn router(state: AppState) -> Router {
         .route("/devices/{name}/devicelog", get(device_log))
         .route("/ports", get(all_ports))
         .route("/alerts", get(alerts))
+        .route("/alerts/ack", post(ack_alert))
         .route("/syslog", get(syslog))
         .route("/devices/{name}/actions", post(action))
         .route("/devices/{name}/backups", get(device_backups).post(backup_now))
@@ -142,7 +143,7 @@ fn device_row(st: &AppState, name: &str) -> anyhow::Result<Value> {
         "sensors_alert": snap.map(|s| s.sensors.iter().filter(|x| x.status == "warning" || x.status == "critical").count()),
         "vlans": snap.map(|s| s.vlans.len()),
         "last_up": st.engine.store.last_up(name)?,
-        "alerts": st.engine.store.alerts(Some(name))?.len(),
+        "alerts": st.engine.store.alerts(Some(name))?.iter().filter(|a| !a.acked()).count(),
         "name": name,
         "kind": node.cfg.kind,
         "host": node.cfg.host,
@@ -206,8 +207,9 @@ async fn summary(State(st): State<AppState>) -> Res {
         "syslog": st.engine.cfg.server.syslog_listen.is_some(),
         "managed": managed, "managed_online": managed_on,
         "clients": clients, "version": env!("CARGO_PKG_VERSION"),
-        "alerts_critical": active_alerts(&st)?.iter().filter(|a| a.severity == "critical").count(),
-        "alerts_warning": active_alerts(&st)?.iter().filter(|a| a.severity != "critical").count(),
+        "alerts_critical": active_alerts(&st)?.iter().filter(|a| !a.acked() && a.severity == "critical").count(),
+        "alerts_warning": active_alerts(&st)?.iter().filter(|a| !a.acked() && a.severity != "critical").count(),
+        "alerts_acked": active_alerts(&st)?.iter().filter(|a| a.acked()).count(),
         "events": st.engine.store.events(None, 15)?,
     }))
 }
@@ -255,6 +257,7 @@ async fn device(State(st): State<AppState>, Path(name): Path<String>) -> Res {
         row["inventory"] = json!(snap.inventory);
         row["arp"] = json!(snap.arp);
         row["poe"] = json!(snap.poe);
+        row["guests"] = json!(snap.guests);
     }
     row["first_seen"] = json!(st.engine.store.first_seen(&name)?);
     row["alerts"] = json!(st.engine.store.alerts(Some(&name))?);
@@ -485,6 +488,31 @@ async fn device_log(State(st): State<AppState>, Path(name): Path<String>) -> Res
 
 async fn alerts(State(st): State<AppState>) -> Res {
     ok(active_alerts(&st)?)
+}
+
+#[derive(Deserialize)]
+struct AckReq {
+    device: String,
+    key: String,
+    #[serde(default = "yes")]
+    ack: bool,
+    #[serde(default)]
+    note: String,
+}
+fn yes() -> bool {
+    true
+}
+
+async fn ack_alert(State(st): State<AppState>, Json(r): Json<AckReq>) -> Res {
+    if r.note.len() > 500 {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "note is too long (500 characters at most)".into()));
+    }
+    let done = st.engine.store.ack_alert(&r.device, &r.key, r.ack, "web", &r.note)?;
+    if !done {
+        return Err(ApiError(StatusCode::NOT_FOUND, "that alert is no longer active".into()));
+    }
+    st.engine.store.audit(&r.device, &format!("{} alert {}", if r.ack { "acknowledge" } else { "unacknowledge" }, r.key), true, &r.note, "web")?;
+    ok(json!({"ok": true}))
 }
 
 async fn action(State(st): State<AppState>, Path(name): Path<String>, Json(a): Json<Action>) -> Res {

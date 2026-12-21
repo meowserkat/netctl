@@ -93,6 +93,8 @@ pub enum DeviceKind {
     TplinkAp,
     /// Aruba Instant virtual controller (REST API on :4343 + SSH CLI).
     ArubaInstant,
+    /// Proxmox VE host or cluster (REST API token on :8006, optional SSH and SNMP).
+    Proxmox,
     /// Anything else that speaks SNMP (monitoring only, plus ifAdminStatus via SNMP SET).
     Snmp,
 }
@@ -295,6 +297,9 @@ pub fn validate_device(d: &DeviceConfig) -> Result<()> {
         }
         DeviceKind::Opnsense if (d.api_key.is_none() || d.api_secret.is_none()) && d.snmp.is_none() => {
             bail!("{}: opnsense needs an API key and secret, or SNMP", d.name)
+        }
+        DeviceKind::Proxmox if d.api_token.is_none() && d.ssh.is_none() && d.snmp.is_none() => {
+            bail!("{}: proxmox needs an API token, SSH or SNMP", d.name)
         }
         DeviceKind::Omada if d.omada.is_none() => bail!("{}: omada needs the Omada Open API settings", d.name),
         DeviceKind::Snmp if d.snmp.is_none() => bail!("{}: an SNMP device needs SNMP settings", d.name),

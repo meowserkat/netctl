@@ -71,6 +71,17 @@ api_secret = { env = "OPN_SECRET" }
 [device.snmp]                       # os-net-snmp plugin
 community = { env = "SNMP_COMMUNITY" }
 
+# ---------------------------------------------------------------- Proxmox VE
+[[device]]
+name = "pve1"
+kind = "proxmox"
+host = "10.0.0.20"                  # any node of a cluster
+verify_tls = false
+api_token = { env = "PVE_TOKEN" }   # "netctl@pve!monitor=<uuid>" (Datacenter > Permissions > API Tokens)
+# [device.ssh]                      # optional: console commands (qm list, pct list, ...)
+# username = "root"
+# password = { env = "PVE_SSH_PASSWORD" }
+
 # ---------------------------------------------------------------- TP-Link Omada controller
 # One entry per controller; its EAPs and switches appear as managed devices.
 [[device]]

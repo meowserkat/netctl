@@ -123,6 +123,16 @@ pub struct ActiveAlert {
     pub severity: String,
     pub message: String,
     pub since: i64,
+    /// Set while someone has acknowledged the alert. Cleared when it recovers or gets worse.
+    pub ack_ts: Option<i64>,
+    pub ack_by: Option<String>,
+    pub ack_note: Option<String>,
+}
+
+impl ActiveAlert {
+    pub fn acked(&self) -> bool {
+        self.ack_ts.is_some()
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -201,6 +211,11 @@ impl Store {
                 since INTEGER NOT NULL, PRIMARY KEY(device, key));
             "#,
         )?;
+        // 0.0.7: acknowledgement on alerts.
+        let has_ack: bool = db.prepare("SELECT 1 FROM pragma_table_info('alerts') WHERE name = 'ack_ts'")?.exists([])?;
+        if !has_ack {
+            db.execute_batch("ALTER TABLE alerts ADD COLUMN ack_ts INTEGER; ALTER TABLE alerts ADD COLUMN ack_by TEXT; ALTER TABLE alerts ADD COLUMN ack_note TEXT;")?;
+        }
         // 0.0.3: packet counters on interface samples.
         let has_pkts: bool = db
             .prepare("SELECT 1 FROM pragma_table_info('if_samples') WHERE name = 'in_pkts'")?
@@ -387,13 +402,45 @@ impl Store {
     pub fn alerts(&self, device: Option<&str>) -> Result<Vec<ActiveAlert>> {
         let db = self.db.lock().unwrap();
         let mut st = db.prepare(
-            "SELECT device, key, severity, message, since FROM alerts WHERE (?1 IS NULL OR device=?1)
-             ORDER BY severity = 'critical' DESC, since DESC",
+            "SELECT device, key, severity, message, since, ack_ts, ack_by, ack_note FROM alerts WHERE (?1 IS NULL OR device=?1)
+             ORDER BY ack_ts IS NOT NULL, severity = 'critical' DESC, since DESC",
         )?;
         let v = st
-            .query_map([device], |r| Ok(ActiveAlert { device: r.get(0)?, key: r.get(1)?, severity: r.get(2)?, message: r.get(3)?, since: r.get(4)? }))?
+            .query_map([device], |r| {
+                Ok(ActiveAlert {
+                    device: r.get(0)?,
+                    key: r.get(1)?,
+                    severity: r.get(2)?,
+                    message: r.get(3)?,
+                    since: r.get(4)?,
+                    ack_ts: r.get(5)?,
+                    ack_by: r.get(6)?,
+                    ack_note: r.get(7)?,
+                })
+            })?
             .collect::<Result<_, _>>()?;
         Ok(v)
+    }
+
+    /// Acknowledge (or with `ack = false`, un-acknowledge) an active alert. Returns false if
+    /// the alert isn't active any more.
+    pub fn ack_alert(&self, device: &str, key: &str, ack: bool, by: &str, note: &str) -> Result<bool> {
+        let db = self.db.lock().unwrap();
+        let n = if ack {
+            db.execute(
+                "UPDATE alerts SET ack_ts=?3, ack_by=?4, ack_note=?5 WHERE device=?1 AND key=?2",
+                params![device, key, now(), by, (!note.trim().is_empty()).then(|| note.trim())],
+            )?
+        } else {
+            db.execute("UPDATE alerts SET ack_ts=NULL, ack_by=NULL, ack_note=NULL WHERE device=?1 AND key=?2", params![device, key])?
+        };
+        if n > 0 {
+            let msg = db.query_row("SELECT message FROM alerts WHERE device=?1 AND key=?2", params![device, key], |r| r.get::<_, String>(0))?;
+            let what = if ack { format!("alert acknowledged by {by}: {msg}") } else { format!("alert acknowledgement removed: {msg}") };
+            let what = if ack && !note.trim().is_empty() { format!("{what} ({})", note.trim()) } else { what };
+            ev(&db, now(), device, "info", &what)?;
+        }
+        Ok(n > 0)
     }
 
     pub fn event(&self, device: &str, severity: &str, message: &str) -> Result<()> {
@@ -730,6 +777,10 @@ fn sync_alerts(db: &Connection, ts: i64, device: &str, now_active: &[crate::aler
             Some(o) => {
                 if o.1 != a.severity && a.key != "device_down" {
                     ev(db, ts, device, a.severity, &format!("alert now {}: {}", a.severity, a.message))?;
+                }
+                // An acknowledged warning that turns critical needs attention again.
+                if o.1 != "critical" && a.severity == "critical" {
+                    db.execute("UPDATE alerts SET ack_ts=NULL, ack_by=NULL, ack_note=NULL WHERE device=?1 AND key=?2", params![device, a.key])?;
                 }
                 db.execute("UPDATE alerts SET severity=?3, message=?4 WHERE device=?1 AND key=?2", params![device, a.key, a.severity, a.message])?;
             }

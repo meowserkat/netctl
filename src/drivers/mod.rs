@@ -8,6 +8,7 @@ pub mod fortigate;
 pub mod generic;
 pub mod omada;
 pub mod opnsense;
+pub mod proxmox;
 pub mod tplink;
 
 use crate::config::{DeviceConfig, DeviceKind};
@@ -60,7 +61,7 @@ impl Node {
             DeviceKind::TplinkSwitch => Some(Dialect::TplinkJetstream),
             DeviceKind::Fortigate => Some(Dialect::FortiOs),
             DeviceKind::ArubaInstant => Some(Dialect::ArubaInstant),
-            DeviceKind::Opnsense | DeviceKind::TplinkAp | DeviceKind::Snmp => Some(Dialect::Shell),
+            DeviceKind::Opnsense | DeviceKind::TplinkAp | DeviceKind::Snmp | DeviceKind::Proxmox => Some(Dialect::Shell),
             DeviceKind::Omada => None,
         };
         let cli = match (&cfg.ssh, dialect) {
@@ -72,6 +73,7 @@ impl Node {
             DeviceKind::Fortigate => Box::new(fortigate::FortiGate::new(&cfg)?),
             DeviceKind::Opnsense => Box::new(opnsense::Opnsense::new(&cfg)?),
             DeviceKind::Omada => Box::new(omada::Omada::new(&cfg)?),
+            DeviceKind::Proxmox => Box::new(proxmox::Proxmox::new(&cfg)?),
             DeviceKind::TplinkSwitch => Box::new(tplink::TplinkSwitch::new(cli.clone(), snmp.is_some())),
             DeviceKind::ArubaInstant => Box::new(aruba::ArubaInstant::new(&cfg)?),
             DeviceKind::TplinkAp | DeviceKind::Snmp => Box::new(generic::Generic),

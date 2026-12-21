@@ -196,6 +196,29 @@ pub struct Poe {
     pub consumption_w: Option<f64>,
 }
 
+/// A virtual machine or container on a hypervisor (Proxmox VE).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Guest {
+    pub id: u32,
+    pub name: String,
+    /// "VM" or "Container"
+    pub kind: String,
+    pub node: String,
+    /// running | stopped | paused | ...
+    pub status: String,
+    pub cpu_pct: Option<f64>,
+    pub cpus: Option<f64>,
+    pub mem_used: Option<u64>,
+    pub mem_total: Option<u64>,
+    pub disk_total: Option<u64>,
+    pub uptime_secs: Option<u64>,
+    /// Bytes since the guest started.
+    pub net_in: Option<u64>,
+    pub net_out: Option<u64>,
+    pub template: bool,
+    pub tags: Option<String>,
+}
+
 /// Everything one poll of a device returns.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Snapshot {
@@ -221,6 +244,8 @@ pub struct Snapshot {
     pub arp: Vec<ArpEntry>,
     #[serde(default)]
     pub poe: Option<Poe>,
+    #[serde(default)]
+    pub guests: Vec<Guest>,
     /// Which collectors contributed (e.g. ["api", "snmp"]).
     pub sources: Vec<String>,
     /// Non-fatal collector errors (e.g. SNMP timed out but the API worked).
@@ -263,7 +288,7 @@ impl Snapshot {
         macro_rules! take_if_empty {
             ($($f:ident),*) => { $( if self.$f.is_empty() { self.$f = other.$f; } )* };
         }
-        take_if_empty!(processors, mempools, storage, vlans, inventory, arp);
+        take_if_empty!(processors, mempools, storage, vlans, inventory, arp, guests);
         for s in other.sensors {
             if !self.sensors.iter().any(|x| x.name == s.name && x.class == s.class) {
                 self.sensors.push(s);
@@ -296,6 +321,8 @@ pub enum Action {
     BackupConfig,
     /// Reboot the device itself, or a managed device (AP/switch) by MAC.
     Reboot { #[serde(default)] target: Option<String> },
+    /// Start, shut down, stop, reboot, suspend or resume a VM or container by id.
+    GuestPower { id: u32, op: String },
     /// Escape hatch for REST drivers: call any API path with the device's credentials.
     ApiRequest { method: String, path: String, #[serde(default)] body: Option<serde_json::Value> },
 }
@@ -316,6 +343,7 @@ impl Action {
             Action::BackupConfig => "backup_config",
             Action::Reboot { .. } => "reboot",
             Action::ApiRequest { .. } => "api_request",
+            Action::GuestPower { .. } => "guest_power",
         }
     }
     /// Actions that change device state (vs. read-only ones).

@@ -6,6 +6,23 @@ and **Known limitations** so nothing is undocumented.
 
 ---
 
+## 0.0.7 — 2026-12-21
+
+### Added
+- **Proxmox VE** (`kind = "proxmox"`), monitored through the Proxmox API on port 8006 with an API token (`api_token = "user@realm!tokenid=secret"`; the PVEAuditor role is enough to monitor).
+  - Host details: CPU model, Proxmox version, uptime, CPU, memory, swap, root filesystem, every active storage, and network interfaces (bridges, bonds, VLANs) with their addresses. A cluster shows each node, and offline nodes raise warnings.
+  - A **VMs** tab lists every VM and container with status, CPU, memory, disk, uptime, network totals and tags. It has a filter and a column chooser. You can Start, Shut down, Reboot or Stop a guest from there.
+  - **Configuration backups** capture storage, cluster options, each node's network, DNS and hosts, and every guest's configuration as one JSON document.
+  - Optional SSH gives quick commands such as `qm list`, `pct list` and `pvecm status`. Optional SNMP (net-snmp on the host) adds interface traffic graphs.
+- **Acknowledge alerts.** Every alert has an "Acknowledge…" button and an optional note. Acknowledged alerts leave the active list, the dashboard count and the device badges, and appear under "Acknowledged" with who, when and the note. An acknowledgement ends when the alert clears, so a returning problem shows up again. A warning that turns critical also comes back. Acknowledging and unacknowledging are recorded in the event and audit logs.
+
+### Changed
+- **Dashboard widgets flow into a masonry layout.** Each widget takes only the height it needs, and shorter widgets fill the space under shorter ones. There are no more gaps from rows lined up to their tallest widget. Drag-to-reorder still works.
+
+### Known limitations
+- Without SNMP on the Proxmox host, the overall traffic graph stays empty, because the Proxmox API gives no interface counters.
+- Proxmox guest network totals reset when a guest restarts.
+
 ## 0.0.6 — 2026-12-20
 
 ### Added

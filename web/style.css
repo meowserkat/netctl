@@ -382,3 +382,9 @@ pre.output.cli::selection, pre.output.cli *::selection { background: #3a5a8a; }
 }
 .colmenu label.inline { display: flex; gap: 6px; align-items: center; margin: 3px 0; color: var(--text-primary); font-size: 13px; }
 .colmenu button { margin-top: 6px; align-self: flex-start; }
+
+/* 0.0.7: dashboard widgets pack like masonry (row spans are set from each widget's height) */
+.dash.masonry { grid-auto-rows: 4px; grid-auto-flow: row dense; row-gap: 0; }
+.dash.masonry > .card { margin-bottom: 16px; }
+.sev.acked::before { background: var(--axis); }
+.sev.acked { color: var(--text-secondary); }

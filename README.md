@@ -17,6 +17,7 @@ database.
 | TP-Link Omada controller (EAPs, switches) | Omada Open API | Device reboot, switch port up/down and name |
 | TP-Link standalone switches | SNMP (incl. TP-Link CPU/memory MIB), SSH CLI (`show system-info`, CPU, memory) | SSH CLI (JetStream): port up/down, description, VLAN, push config, backup; SNMP SET |
 | TP-Link standalone EAPs | SNMP | SSH shell commands |
+| Proxmox VE hosts and clusters | Proxmox API (host, storage, VMs and containers), SNMP | VM/container start, shut down, reboot, stop; host reboot; config backup (JSON); SSH shell |
 | Aruba Instant APs | REST API (`show aps`, `show clients`), SNMP | Backup via API; SSH CLI config (`commit apply`) |
 | Anything with SNMP | SNMP v1/v2c/v3 | Port up/down with a write community |
 
@@ -25,14 +26,14 @@ knows. Actions try the vendor API first, then the SSH CLI, then SNMP SET.
 
 ## Features
 
-- **Dashboard:** movable tiles and widgets (drag the ⠿ handle; the layout is remembered); devices up, ports up, managed APs and switches, clients and active alerts; top devices by traffic with sparklines; device summary (devices, ports, health); an availability map; busiest devices, memory use and top ports; recent alerts, events and syslog.
+- **Dashboard:** masonry layout with movable tiles and widgets (drag the ⠿ handle; the layout is remembered); devices up, ports up, managed APs and switches, clients and active alerts; top devices by traffic with sparklines; device summary (devices, ports, health); an availability map; busiest devices, memory use and top ports; recent alerts, events and syslog.
 - **Devices page:** grouped by type (network, firewall, wireless, server), filtered by status, OS, version, platform and location, as a basic or detailed list or as a wall of traffic, CPU, memory or temperature graphs.
 - **Syslog:** built-in receiver (`syslog_listen`), searchable Syslog page, and a Syslog tab per device that also reads the device's own log buffer over SSH.
 - **Device pages modelled on LibreNMS:** system details, overall traffic, port summary, 90-day availability, processors, memory pools, storage, temperature/fan/power sensors, PoE, alerts and events on one overview, with CPU, memory and traffic sparklines in the header.
-- **Tabs per device:** Graphs, Health, Ports, VLANs, Neighbours, Inventory, ARP, Wireless, Firewall, Alerts, Syslog, Logs, Backups, Console (empty ones are hidden).
+- **Tabs per device:** Graphs, Health, Ports, VLANs, Neighbours, Inventory, ARP, VMs, Wireless, Firewall, Alerts, Syslog, Logs, Backups, Console (empty ones are hidden).
 - **Graphs** for traffic, packets, errors, CPU, memory, clients, availability and every sensor, from 6 hours to 2 years or any custom range. Raw samples are rolled up hourly and kept for 2 years.
 - **Ports:** detailed table (speed, duplex, VLAN, rates, packets, errors, media, MAC, IP, PoE, last change), per-port graphs, a column chooser, and a page with every port of every device.
-- **Alerts:** built-in rules for unreachable devices, high CPU/memory/storage, failing sensors, offline APs and PoE budget, with events when they start and clear.
+- **Alerts:** acknowledge with a note to hide an alert until it clears; built-in rules for unreachable devices, high CPU/memory/storage, failing sensors, offline APs and PoE budget, with events when they start and clear.
 - Topology map built from LLDP, CDP and controller uplinks.
 - Wireless view: managed APs/switches with status and clients, client list with SSID, AP and signal.
 - Firewall policies (FortiGate, OPNsense) with hit counts and enable/disable.
@@ -46,6 +47,7 @@ Devices page, device overview, graphs and health:
 
 ![Device overview](docs/device.png)
 ![Console](docs/console.png)
+![Proxmox VMs](docs/proxmox.png)
 ![Graphs](docs/graphs.png)
 ![Health](docs/health.png)
 
@@ -108,6 +110,7 @@ Use `-c path/to/netctl.toml` to pick another config file. `RUST_LOG=netctl=debug
 - **OPNsense:** System → Access → Users → (user) → API keys. For SNMP install `os-net-snmp`.
 - **Omada:** Global → Settings → Platform Integration → Open API → Add new app (Client mode, admin role). Use the Interface Access Address as `base_url`, plus Omada ID, Client ID and Client Secret.
 - **TP-Link standalone switch:** enable SSH and SNMP in the web UI (or the Omada controller for Omada-managed switches). Without SNMP, netctl still shows CPU, memory and system details over SSH, but not ports or traffic graphs. Many models need `legacy_algorithms = true`.
+- **Proxmox VE:** Datacenter → Permissions → API Tokens → Add (untick "Privilege Separation", or give the token the PVEAuditor role on `/`, plus VM.PowerMgmt to start and stop guests). Put `user@realm!tokenid=secret` in `api_token`. For interface graphs, install `snmpd` on the host.
 - **Aruba Instant:** on the VC, `allow-rest-api` (Instant 8.x). The REST API listens on port 4343.
 
 ## Backups
