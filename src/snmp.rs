@@ -519,6 +519,15 @@ impl SnmpClient {
             neighbors.extend(self.cdp(&interfaces).await);
         }
 
+        let mut warnings = Vec::new();
+        // The agent answers but hides everything past the system group: Debian/Proxmox ship
+        // snmpd with `rocommunity public default -V systemonly`.
+        if interfaces.is_empty() && processors.is_empty() && storage.is_empty() && mempools.is_empty() {
+            warnings.push(
+                "snmp: the agent answers but shows only its system group (a restricted view). On Linux/Proxmox, remove \"-V systemonly\" from the rocommunity line in /etc/snmp/snmpd.conf and restart snmpd"
+                    .to_string(),
+            );
+        }
         Ok(Snapshot {
             facts,
             interfaces,
@@ -530,6 +539,7 @@ impl SnmpClient {
             poe,
             arp,
             sources: vec!["snmp".into()],
+            warnings,
             ..Default::default()
         })
     }

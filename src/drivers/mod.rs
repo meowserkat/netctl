@@ -73,7 +73,7 @@ impl Node {
             DeviceKind::Fortigate => Box::new(fortigate::FortiGate::new(&cfg)?),
             DeviceKind::Opnsense => Box::new(opnsense::Opnsense::new(&cfg)?),
             DeviceKind::Omada => Box::new(omada::Omada::new(&cfg)?),
-            DeviceKind::Proxmox => Box::new(proxmox::Proxmox::new(&cfg)?),
+            DeviceKind::Proxmox => Box::new(proxmox::Proxmox::new(&cfg, cli.clone())?),
             DeviceKind::TplinkSwitch => Box::new(tplink::TplinkSwitch::new(cli.clone(), snmp.is_some())),
             DeviceKind::ArubaInstant => Box::new(aruba::ArubaInstant::new(&cfg)?),
             DeviceKind::TplinkAp | DeviceKind::Snmp => Box::new(generic::Generic),
@@ -122,6 +122,9 @@ impl Node {
             _ => d,
         };
         let mut snap = self.combine(d, s)?;
+        if self.cfg.kind != DeviceKind::Proxmox && snap.facts.description.as_deref().is_some_and(|d| d.contains("-pve ") || d.contains("-pve#") || d.ends_with("-pve")) {
+            snap.warnings.push("this looks like a Proxmox VE host: set its type to Proxmox VE in Settings to see VMs, storage and host stats".into());
+        }
         if snmp_ok {
             let (inv, vlans) = self.discovery().await;
             if snap.inventory.is_empty() {

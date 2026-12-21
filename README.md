@@ -17,7 +17,7 @@ database.
 | TP-Link Omada controller (EAPs, switches) | Omada Open API | Device reboot, switch port up/down and name |
 | TP-Link standalone switches | SNMP (incl. TP-Link CPU/memory MIB), SSH CLI (`show system-info`, CPU, memory) | SSH CLI (JetStream): port up/down, description, VLAN, push config, backup; SNMP SET |
 | TP-Link standalone EAPs | SNMP | SSH shell commands |
-| Proxmox VE hosts and clusters | Proxmox API (host, storage, VMs and containers), SNMP | VM/container start, shut down, reboot, stop; host reboot; config backup (JSON); SSH shell |
+| Proxmox VE hosts and clusters | Proxmox API or SSH (`pvesh`, `/proc`): host, storage, VMs and containers, interface traffic; SNMP | VM/container start, shut down, reboot, stop; host reboot; config backup (JSON); SSH shell |
 | Aruba Instant APs | REST API (`show aps`, `show clients`), SNMP | Backup via API; SSH CLI config (`commit apply`) |
 | Anything with SNMP | SNMP v1/v2c/v3 | Port up/down with a write community |
 
@@ -110,7 +110,7 @@ Use `-c path/to/netctl.toml` to pick another config file. `RUST_LOG=netctl=debug
 - **OPNsense:** System → Access → Users → (user) → API keys. For SNMP install `os-net-snmp`.
 - **Omada:** Global → Settings → Platform Integration → Open API → Add new app (Client mode, admin role). Use the Interface Access Address as `base_url`, plus Omada ID, Client ID and Client Secret.
 - **TP-Link standalone switch:** enable SSH and SNMP in the web UI (or the Omada controller for Omada-managed switches). Without SNMP, netctl still shows CPU, memory and system details over SSH, but not ports or traffic graphs. Many models need `legacy_algorithms = true`.
-- **Proxmox VE:** Datacenter → Permissions → API Tokens → Add (untick "Privilege Separation", or give the token the PVEAuditor role on `/`, plus VM.PowerMgmt to start and stop guests). Put `user@realm!tokenid=secret` in `api_token`. For interface graphs, install `snmpd` on the host.
+- **Proxmox VE:** either SSH as root (or a user allowed `sudo -n pvesh`), which gives everything including VMs and interface traffic, or an API token. For a token: Datacenter → Permissions → API Tokens → Add (untick "Privilege Separation", or give the token the PVEAuditor role on `/`, plus VM.PowerMgmt to start and stop guests). Put `user@realm!tokenid=secret` in `api_token`. With a token, also set up SSH for interface traffic graphs. If you add SNMP, Debian's default `snmpd.conf` shows only the system group: remove `-V systemonly` from the `rocommunity` line and set `agentaddress udp:161`.
 - **Aruba Instant:** on the VC, `allow-rest-api` (Instant 8.x). The REST API listens on port 4343.
 
 ## Backups

@@ -6,6 +6,20 @@ and **Known limitations** so nothing is undocumented.
 
 ---
 
+## 0.0.8 — 2026-12-21
+
+### Added
+- **Proxmox VE over SSH.** You don't need an API token any more.
+  - Logged in as root, or as a user allowed to run `sudo -n pvesh`, netctl uses `pvesh` to read the host, storage, network and every VM and container, the same data the API gives. VM power actions and configuration backups work over SSH too. Backups are the `/etc/pve` and `/etc/network/interfaces` files.
+  - Logged in as any other user, it still reads CPU, memory, swap, uptime, root disk and interfaces from `/proc` and `/sys`. A warning says what the VM list needs.
+- **Proxmox interface traffic.** Byte, packet and error counters come from `/proc/net/dev` whenever SSH is set up, even alongside an API token, because the API has no interface counters. The overall traffic graph counts the physical NICs.
+- **Clearer warnings:**
+  - An SNMP agent that answers but exposes only its system group now raises a warning with the fix. This is the Debian/Proxmox default `rocommunity public default -V systemonly`.
+  - A host whose SNMP description shows a Proxmox kernel, but whose type is set to something else, now gets a warning to switch its type to Proxmox VE.
+
+### Fixed
+- Proxmox interface types now match the rest of netctl: `ethernet`, `lag`, `bridge` and `l2vlan`.
+
 ## 0.0.7 — 2026-12-21
 
 ### Added
