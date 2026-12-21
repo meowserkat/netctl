@@ -249,6 +249,41 @@ function masonry(box) {
   box.classList.add("masonry");
 }
 
+// Widget widths: each child of a grid can span 1..all columns. Narrower/wider buttons sit
+// beside the drag handle; widths are saved per widget under `storeKey`. "wide" widgets
+// start at full width.
+function resizable(box, storeKey) {
+  const FULL = 99;
+  const sizes = JSON.parse(localStorage.getItem(storeKey) || "{}");
+  const cols = () => Math.max(1, getComputedStyle(box).gridTemplateColumns.split(" ").filter(Boolean).length);
+  const want = (el) => sizes[el.dataset.key] ?? (el.classList.contains("wide") ? FULL : 1);
+  const apply = () => {
+    const n = cols();
+    for (const el of box.children) {
+      const span = Math.min(want(el), n);
+      el.style.gridColumn = span >= n ? "1 / -1" : `span ${span}`;
+      const [less, more] = el.querySelectorAll(":scope > .sizer > button");
+      if (less) { less.disabled = span <= 1; more.disabled = span >= n; }
+    }
+  };
+  const set = (el, delta) => {
+    const n = cols();
+    const next = Math.max(1, Math.min(n, Math.min(want(el), n) + delta));
+    sizes[el.dataset.key] = next >= n ? FULL : next;
+    localStorage.setItem(storeKey, JSON.stringify(sizes));
+    apply();
+  };
+  for (const el of box.children) {
+    el.classList.add("sizable");
+    const name = el.dataset.title || "widget";
+    el.append(h("span", { class: "sizer" },
+      h("button", { type: "button", title: "Narrower", "aria-label": "Make " + name + " narrower", onclick: () => set(el, -1) }, "◂"),
+      h("button", { type: "button", title: "Wider", "aria-label": "Make " + name + " wider", onclick: () => set(el, 1) }, "▸")));
+  }
+  new ResizeObserver(apply).observe(box);
+  apply();
+}
+
 // Column chooser for tables: returns the visible columns and a control to change them.
 function columnChooser(cols, storeKey, onChange, defaultHidden = []) {
   let hidden = new Set(JSON.parse(localStorage.getItem(storeKey) || "null") || defaultHidden);
@@ -706,10 +741,11 @@ async function viewOverview() {
   );
   sortable(tiles, "netctl.dash.tiles");
   sortable(dash, "netctl.dash.widgets");
+  resizable(dash, "netctl.dash.sizes");
   masonry(dash);
-  const reset = h("button", { type: "button", class: "small ghost", onclick: () => { localStorage.removeItem("netctl.dash.tiles"); localStorage.removeItem("netctl.dash.widgets"); viewOverview(); } }, "Reset layout");
+  const reset = h("button", { type: "button", class: "small ghost", onclick: () => { localStorage.removeItem("netctl.dash.tiles"); localStorage.removeItem("netctl.dash.widgets"); localStorage.removeItem("netctl.dash.sizes"); viewOverview(); } }, "Reset layout");
   main().replaceChildren(tiles, dash,
-    h("p", { class: "muted toolbar" }, "netctl " + sum.version, h("span", { class: "spacer" }), h("span", { class: "small" }, "Drag the ⠿ handle on a tile or widget to move it. The layout is remembered in this browser."), reset),
+    h("p", { class: "muted toolbar" }, "netctl " + sum.version, h("span", { class: "spacer" }), h("span", { class: "small" }, "Drag the ⠿ handle to move a tile or widget, and use ◂ ▸ to make a widget narrower or wider. The layout is remembered in this browser."), reset),
   );
 }
 
@@ -1222,7 +1258,7 @@ async function tabGuests(d, body) {
   const render = () => {
     const q = filter.value.toLowerCase(), st = state.value.toLowerCase();
     list.replaceChildren(table(cc.visible(), all.filter((g) => (!q || [g.id, g.name, g.node, g.tags].join(" ").toLowerCase().includes(q)) && (st === "all" || g.status === st)),
-      { sortBy: 0, empty: all.length ? "No VMs match." : "No VMs or containers reported (needs the Proxmox API token)." }));
+      { sortBy: 0, empty: all.length ? "No VMs match." : (d.warnings || []).find((w) => /pvesh|guests/.test(w)) || "No VMs or containers reported. netctl reads them with an API token, or over SSH as root (or a user allowed \"sudo -n pvesh\")." }));
   };
   filter.addEventListener("input", render);
   state.addEventListener("change", render);

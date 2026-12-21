@@ -6,6 +6,14 @@ and **Known limitations** so nothing is undocumented.
 
 ---
 
+## 0.0.9 — 2026-12-21
+
+### Added
+- **Resizable dashboard widgets.** Each widget has ◂ ▸ buttons beside its drag handle to make it one column narrower or wider, from a single column up to the full width. Widths are remembered in the browser and fit the number of columns the window has room for. "Reset layout" restores them along with the order.
+
+### Changed
+- The VMs tab says what's missing when no guests are listed: an API token, or SSH as root (or a user allowed `sudo -n pvesh`).
+
 ## 0.0.8 — 2026-12-21
 
 ### Added
