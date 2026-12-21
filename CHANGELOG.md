@@ -6,6 +6,15 @@ and **Known limitations** so nothing is undocumented.
 
 ---
 
+## 0.0.10 — 2026-12-21
+
+### Changed
+- **Proxmox falls back to SSH when the API token can't do something.**
+  - If the token is refused (HTTP 403) or the API is unreachable, and SSH is set up, netctl reads the host and VMs over SSH (`pvesh`) instead. The API's error stays as a warning so it can still be fixed.
+  - If only the VM list is refused, the host data still comes from the API and the VMs from SSH.
+  - VM power actions and backups that the token isn't allowed to do are retried over SSH.
+- The 403 hint now says the role has to go on the token itself when the token has Privilege Separation turned on. That's the usual cause when the user already has the role.
+
 ## 0.0.9 — 2026-12-21
 
 ### Added

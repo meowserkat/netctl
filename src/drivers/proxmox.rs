@@ -61,7 +61,7 @@ impl Proxmox {
             let hint = if st == reqwest::StatusCode::UNAUTHORIZED {
                 " (check the API token)"
             } else if st == reqwest::StatusCode::FORBIDDEN {
-                " (the token lacks permission; give it the PVEAuditor role on /)"
+                " (the token lacks permission: give the PVEAuditor role on / to the token itself, not only its user, when Privilege Separation is on)"
             } else {
                 ""
             };
@@ -519,10 +519,15 @@ impl Driver for Proxmox {
 
     async fn collect(&self) -> Result<Snapshot> {
         match (&self.token, &self.cli) {
-            (Some(_), cli) => {
-                let mut snap = self.collect_api().await?;
-                // The API has no interface counters; read them over SSH when we can.
-                if let Some(cli) = cli {
+            (Some(_), None) => self.collect_api().await,
+            (Some(_), Some(cli)) => {
+                let api = self.collect_api().await;
+                // What the API couldn't give (no permission, unreachable) comes over SSH.
+                let api_ok = api.as_ref().is_ok_and(|s| !s.processors.is_empty());
+                let guests_ok = api.as_ref().is_ok_and(|s| !s.warnings.iter().any(|w| w.starts_with("guests:")));
+                if api_ok && guests_ok {
+                    // The API has no interface counters; read them over SSH.
+                    let mut snap = api?;
                     match self.collect_ssh(cli, false).await {
                         Ok((_, sec)) => {
                             apply_counters(&mut snap, &sec);
@@ -530,7 +535,44 @@ impl Driver for Proxmox {
                         }
                         Err(e) => snap.warnings.push(format!("ssh (interface traffic): {e:#}")),
                     }
+                    return Ok(snap);
                 }
+                let (mut ssh, sec) = match self.collect_ssh(cli, true).await {
+                    Ok(x) => x,
+                    // SSH failed too: report the API result (or both errors).
+                    Err(e) => {
+                        return match api {
+                            Ok(mut s) => {
+                                s.warnings.push(format!("ssh fallback: {e:#}"));
+                                Ok(s)
+                            }
+                            Err(a) => bail!("API: {a:#}; SSH: {e:#}"),
+                        };
+                    }
+                };
+                apply_counters(&mut ssh, &sec);
+                let mut snap = match api {
+                    Ok(mut a) if api_ok => {
+                        // Host data from the API, guests from SSH.
+                        a.warnings.retain(|w| !w.starts_with("guests:") || ssh.guests.is_empty());
+                        if !ssh.guests.is_empty() {
+                            a.guests = std::mem::take(&mut ssh.guests);
+                        }
+                        apply_counters(&mut a, &sec);
+                        a.sources.push("ssh".into());
+                        a.warnings.extend(ssh.warnings);
+                        a
+                    }
+                    Ok(a) => {
+                        ssh.warnings.extend(a.warnings.into_iter().map(|w| format!("proxmox api: {w}")));
+                        ssh
+                    }
+                    Err(e) => {
+                        ssh.warnings.push(format!("proxmox api: {e:#}; using SSH instead"));
+                        ssh
+                    }
+                };
+                snap.warnings.dedup();
                 Ok(snap)
             }
             (None, Some(cli)) => {
@@ -545,28 +587,44 @@ impl Driver for Proxmox {
     async fn execute(&self, action: &Action) -> Result<ActionResult> {
         if self.token.is_none() {
             let Some(cli) = &self.cli else { return unsupported() };
-            return match action {
-                Action::GuestPower { id, op } => {
-                    if !GUEST_OPS.contains(&op.as_str()) {
-                        bail!("unknown power action {op:?}");
-                    }
-                    let res = self.pvesh(cli, "get /cluster/resources --type vm").await?;
-                    let all: Value = serde_json::from_str(res.trim()).map_err(|_| anyhow::anyhow!("pvesh didn't run: log in as root, allow \"sudo -n pvesh\", or add an API token"))?;
-                    let g = guest_list(&all).into_iter().find(|g| g.id == *id).with_context(|| format!("no VM or container {id}"))?;
-                    let kind = if g.kind == "VM" { "qemu" } else { "lxc" };
-                    let out = self.pvesh(cli, &format!("create /nodes/{}/{kind}/{id}/status/{op}", g.node)).await?;
-                    Ok(ActionResult::ok(format!("{op} {} {id} ({}) on {}: {}", g.kind, g.name, g.node, out.trim().trim_matches('"'))))
-                }
-                Action::BackupConfig => {
-                    let text = cli.target.exec(SSH_BACKUP).await?;
-                    if text.trim().is_empty() {
-                        bail!("nothing readable under /etc/pve (log in as root to back up the configuration)");
-                    }
-                    Ok(ActionResult::config(text))
-                }
-                _ => unsupported(),
-            };
+            return self.execute_ssh(cli, action).await;
         }
+        match (self.execute_api(action).await, &self.cli) {
+            // The token may not be allowed to do this; SSH as root may be.
+            (Err(e), Some(cli)) if format!("{e:#}").contains("HTTP 403") && matches!(action, Action::GuestPower { .. } | Action::BackupConfig) => {
+                self.execute_ssh(cli, action).await.map_err(|s| anyhow::anyhow!("API: {e:#}; SSH: {s:#}"))
+            }
+            (r, _) => r,
+        }
+    }
+}
+
+impl Proxmox {
+    async fn execute_ssh(&self, cli: &CliOps, action: &Action) -> Result<ActionResult> {
+        match action {
+            Action::GuestPower { id, op } => {
+                if !GUEST_OPS.contains(&op.as_str()) {
+                    bail!("unknown power action {op:?}");
+                }
+                let res = self.pvesh(cli, "get /cluster/resources --type vm").await?;
+                let all: Value = serde_json::from_str(res.trim()).map_err(|_| anyhow::anyhow!("pvesh didn't run: log in as root, allow \"sudo -n pvesh\", or add an API token"))?;
+                let g = guest_list(&all).into_iter().find(|g| g.id == *id).with_context(|| format!("no VM or container {id}"))?;
+                let kind = if g.kind == "VM" { "qemu" } else { "lxc" };
+                let out = self.pvesh(cli, &format!("create /nodes/{}/{kind}/{id}/status/{op}", g.node)).await?;
+                Ok(ActionResult::ok(format!("{op} {} {id} ({}) on {}: {}", g.kind, g.name, g.node, out.trim().trim_matches('"'))))
+            }
+            Action::BackupConfig => {
+                let text = cli.target.exec(SSH_BACKUP).await?;
+                if text.trim().is_empty() {
+                    bail!("nothing readable under /etc/pve (log in as root to back up the configuration)");
+                }
+                Ok(ActionResult::config(text))
+            }
+            _ => unsupported(),
+        }
+    }
+
+    async fn execute_api(&self, action: &Action) -> Result<ActionResult> {
         match action {
             Action::GuestPower { id, op } => {
                 let op = op.as_str();
