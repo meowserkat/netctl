@@ -26,7 +26,11 @@ function s(tag, attrs = {}, ...kids) {
 
 // ---------------------------------------------------------------- API
 const tokenKey = "netctl.token";
+// Counts page changes. A page that is still loading when you open another one must not
+// draw over it when its data arrives, so reads that belong to an old page never finish.
+let pageNo = 0;
 async function api(path, opts = {}) {
+  const page = pageNo, isRead = !opts.method || opts.method === "GET";
   const headers = { "Content-Type": "application/json" };
   const t = localStorage.getItem(tokenKey);
   if (t) headers.Authorization = "Bearer " + t;
@@ -34,6 +38,7 @@ async function api(path, opts = {}) {
   if (r.status === 401) { showLogin(); throw new Error("Sign in required"); }
   const ct = r.headers.get("content-type") || "";
   const body = ct.includes("json") ? await r.json() : await r.text();
+  if (isRead && page !== pageNo) return new Promise(() => {});
   if (!r.ok) throw new Error((body && body.error) || ("HTTP " + r.status));
   return body;
 }
@@ -820,7 +825,7 @@ async function viewDevice(name, tab, sub) {
       h("span", { class: "badge" }, KIND[d.kind] || d.kind),
       ...unacked(d.alerts).length ? [h("a", { class: "badge alert", href: `#/device/${encodeURIComponent(name)}/Alerts` }, `${unacked(d.alerts).length} alert${unacked(d.alerts).length > 1 ? "s" : ""}`)] : [],
       h("span", { class: "spacer" }),
-      h("button", { type: "button", onclick: async (e) => { e.target.disabled = true; try { await post(`/devices/${encodeURIComponent(name)}/poll`); toast("Polled " + name); route(); } catch (err) { toast(err.message, true); } finally { e.target.disabled = false; } } }, "Poll now"),
+      h("button", { type: "button", onclick: async (e) => { const page = pageNo; e.target.disabled = true; try { await post(`/devices/${encodeURIComponent(name)}/poll`); toast("Polled " + name); if (page === pageNo) route(); } catch (err) { toast(err.message, true); } finally { e.target.disabled = false; } } }, "Poll now"),
       h("button", { type: "button", onclick: () => (location.hash = `#/device/${encodeURIComponent(name)}/edit`) }, d.editable ? "Edit…" : "Settings"),
       d.editable ? h("button", { type: "button", class: "danger", onclick: () => deleteDevice(d) }, "Delete…") : null,
       h("button", { type: "button", class: "danger", onclick: () => doReboot(d) }, "Reboot…")),
@@ -1232,7 +1237,8 @@ async function tabGuests(d, body) {
     try {
       const r = await post(`/devices/${encodeURIComponent(d.name)}/actions`, { type: "guest_power", id: g.id, op });
       toast(r.ok === false ? r.output : `${label}: ${g.name} (task started)`, r.ok === false);
-      setTimeout(() => post(`/devices/${encodeURIComponent(d.name)}/poll`).then(route).catch(() => {}), 4000);
+      const page = pageNo;
+      setTimeout(() => post(`/devices/${encodeURIComponent(d.name)}/poll`).then(() => { if (page === pageNo) route(); }).catch(() => {}), 4000);
     } catch (e) { toast(e.message, true); }
   };
   const btn = (g, op, text) => h("button", { type: "button", class: "small" + (op === "stop" ? " danger" : ""), onclick: (e) => { e.stopPropagation(); power(g, op); } }, text);
@@ -1576,11 +1582,12 @@ async function viewDeviceForm(name) {
     if (el.api_port.value) d.api_port = intOr(el.api_port.value);
     if (k !== "omada" && el.ssh_username.value.trim()) {
       d.ssh = { username: el.ssh_username.value.trim(), password: sec(el.ssh_password), enable_password: sec(el.ssh_enable),
+        key_file: ssh.key_file, timeout_secs: ssh.timeout_secs, // not in the form; keep what is saved
         port: intOr(el.ssh_port.value, 22), legacy_algorithms: el.ssh_legacy.checked };
     }
     const v = el.snmp_version.value;
     if (v) {
-      d.snmp = { version: v, port: intOr(el.snmp_port.value, 161) };
+      d.snmp = { version: v, port: intOr(el.snmp_port.value, 161), timeout_secs: snmp.timeout_secs };
       if (v === "3") Object.assign(d.snmp, { v3_user: el.v3_user.value.trim(), v3_auth_protocol: el.v3_auth_protocol.value, v3_auth_password: sec(el.v3_auth_password), v3_priv_protocol: el.v3_priv_protocol.value, v3_priv_password: sec(el.v3_priv_password) });
       else Object.assign(d.snmp, { community: sec(el.snmp_community), write_community: sec(el.snmp_write) });
     }
@@ -1588,7 +1595,7 @@ async function viewDeviceForm(name) {
     if (k === "opnsense") { d.api_key = sec(el.api_key); d.api_secret = sec(el.api_secret); }
     if (k === "aruba_instant") { if (el.api_username.value.trim()) d.api_username = el.api_username.value.trim(); d.api_password = sec(el.api_password); }
     if (k === "omada") d.omada = { base_url: el.om_base.value.trim(), omadac_id: el.om_id.value.trim(), client_id: el.om_client.value.trim(), client_secret: sec(el.om_secret), sites: list(el.om_sites.value) };
-    if (el.bk_custom.checked) d.backup = { enabled: el.bk_enabled.checked, interval_hours: intOr(el.bk_interval.value, 24), at: list(el.bk_at.value), keep_last: intOr(el.bk_keep.value, 30), max_age_days: intOr(el.bk_age.value, 90), skip_unchanged: true };
+    if (el.bk_custom.checked) d.backup = { enabled: el.bk_enabled.checked, interval_hours: intOr(el.bk_interval.value, 24), at: list(el.bk_at.value), keep_last: intOr(el.bk_keep.value, 30), max_age_days: intOr(el.bk_age.value, 90), skip_unchanged: bk ? bk.skip_unchanged : true };
     return d;
   };
 
@@ -1769,6 +1776,7 @@ async function viewAudit() {
 // ---------------------------------------------------------------- router
 async function route() {
   clearInterval(refreshTimer);
+  const page = ++pageNo;
   $("#tooltip").hidden = true;
   const parts = location.hash.replace(/^#\/?/, "").split("/").map(decodeURIComponent);
   try {
@@ -1785,10 +1793,11 @@ async function route() {
     else if (parts[0] === "audit") await viewAudit();
     else {
       await viewOverview();
+      if (page !== pageNo) return;
       refreshTimer = setInterval(() => { if (!$("#modal").open && !document.hidden) if (!document.querySelector(".dragging")) viewOverview().catch(() => {}); }, 30000);
     }
   } catch (e) {
-    if (e.message !== "Sign in required") main().replaceChildren(h("div", { class: "card" }, h("p", { class: "sev critical" }, e.message)));
+    if (page === pageNo && e.message !== "Sign in required") main().replaceChildren(h("div", { class: "card" }, h("p", { class: "sev critical" }, e.message)));
   }
 }
 

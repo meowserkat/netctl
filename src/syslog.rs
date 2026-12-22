@@ -2,8 +2,10 @@
 //! device by source address and stored for the Syslog views, like LibreNMS's syslog.
 
 use crate::engine::Engine;
+use crate::store::SyslogMsg;
 use std::net::IpAddr;
 use std::sync::Arc;
+use tokio::sync::mpsc;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Parsed {
@@ -65,7 +67,7 @@ pub fn parse(raw: &str) -> Parsed {
     }
     // RFC 3164: "Dec 20 01:00:00 host prog[pid]: msg" — vendors vary a lot, so be lenient.
     let mut body = rest.trim_start();
-    if body.len() > 15 && body.as_bytes().get(3) == Some(&b' ') && body.as_bytes().get(6) == Some(&b' ') {
+    if body.is_char_boundary(15) && body.len() > 15 && body.as_bytes().get(3) == Some(&b' ') && body.as_bytes().get(6) == Some(&b' ') {
         body = body[15..].trim_start();
         // optional hostname before the tag
         if let Some((first, after)) = body.split_once(' ') {
@@ -92,21 +94,61 @@ pub fn spawn(engine: Arc<Engine>, addr: String) {
             }
         };
         tracing::info!("syslog: listening on udp://{addr}");
+        let tx = spawn_writer(engine.clone());
+        let mut dropped = 0u64;
         let mut buf = vec![0u8; 8192];
         loop {
-            let Ok((n, from)) = sock.recv_from(&mut buf).await else { continue };
+            let (n, from) = match sock.recv_from(&mut buf).await {
+                Ok(x) => x,
+                Err(e) => {
+                    tracing::debug!("syslog: receive: {e}");
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    continue;
+                }
+            };
+            let ip = from.ip().to_canonical();
             let text = String::from_utf8_lossy(&buf[..n]);
-            let p = parse(&text);
-            let device = engine.device_for_ip(from.ip()).unwrap_or_else(|| from.ip().to_string());
-            if let Err(e) = engine.store.add_syslog(&device, &from.ip().to_string(), &p) {
-                tracing::warn!("syslog: storing message: {e:#}");
+            let parsed = parse(&text);
+            let device = engine.device_for_ip(ip).unwrap_or_else(|| ip.to_string());
+            let msg = SyslogMsg { ts: crate::store::now(), device, source: ip.to_string(), parsed };
+            // A full queue means messages arrive faster than the disk takes them: drop, don't block.
+            if tx.try_send(msg).is_err() {
+                dropped += 1;
+                if dropped.is_power_of_two() {
+                    tracing::warn!("syslog: {dropped} message(s) dropped, arriving faster than they can be stored");
+                }
             }
         }
     });
 }
 
+/// Store messages from a queue in batches on a thread of their own, so a burst of syslog
+/// costs one disk write instead of one each and never holds up the dashboard.
+fn spawn_writer(engine: Arc<Engine>) -> mpsc::Sender<SyslogMsg> {
+    let (tx, mut rx) = mpsc::channel::<SyslogMsg>(10_000);
+    std::thread::spawn(move || {
+        let mut since_trim = 0;
+        while let Some(first) = rx.blocking_recv() {
+            let mut batch = vec![first];
+            while batch.len() < 1000 {
+                let Ok(m) = rx.try_recv() else { break };
+                batch.push(m);
+            }
+            if let Err(e) = engine.store.add_syslog(&batch) {
+                tracing::warn!("syslog: storing {} message(s): {e:#}", batch.len());
+            }
+            since_trim += batch.len();
+            if since_trim >= 50_000 {
+                since_trim = 0;
+                let _ = engine.store.trim_syslog();
+            }
+        }
+    });
+    tx
+}
+
 pub fn ip_matches(host: &str, ip: IpAddr) -> bool {
-    host.parse::<IpAddr>().map(|h| h == ip).unwrap_or(false)
+    host.trim_matches(['[', ']']).parse::<IpAddr>().map(|h| h.to_canonical() == ip).unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -131,6 +173,13 @@ mod tests {
         assert_eq!(p.severity, 5);
         assert_eq!(p.program, "filterlog");
         assert_eq!(p.message, "block in on igb0");
+    }
+
+    #[test]
+    fn multibyte_at_header_boundary() {
+        // Byte 15 falls inside a character: this used to panic and stop the receiver.
+        let p = parse("<14>Dec 20 01:02:0\u{fffd}\u{fffd}\u{fffd} hello");
+        assert!(p.message.contains("hello"));
     }
 
     #[test]

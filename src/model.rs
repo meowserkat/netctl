@@ -346,6 +346,33 @@ impl Action {
             Action::GuestPower { .. } => "guest_power",
         }
     }
+    /// Reject names that would smuggle extra lines into a CLI session or API path.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        let name = |what: &str, s: &str, max: usize| {
+            if s.trim().is_empty() || s.chars().count() > max || s.chars().any(|c| c.is_control() || c == '"') {
+                anyhow::bail!("invalid {what} {s:?}");
+            }
+            Ok(())
+        };
+        match self {
+            Action::SetInterfaceAdmin { interface, .. } | Action::SetAccessVlan { interface, .. } => name("interface name", interface, 128)?,
+            Action::SetInterfaceDescription { interface, description } => {
+                name("interface name", interface, 128)?;
+                if description.chars().any(char::is_control) {
+                    anyhow::bail!("a description must be a single line");
+                }
+            }
+            Action::SetFirewallRuleEnabled { id, .. } => name("rule id", id, 128)?,
+            Action::Reboot { target: Some(t) } => name("reboot target", t, 128)?,
+            _ => {}
+        }
+        if let Action::SetAccessVlan { vlan, .. } = self {
+            if !(1..=4094).contains(vlan) {
+                anyhow::bail!("VLAN must be between 1 and 4094");
+            }
+        }
+        Ok(())
+    }
     /// Actions that change device state (vs. read-only ones).
     pub fn is_mutating(&self) -> bool {
         match self {
@@ -371,5 +398,20 @@ impl ActionResult {
     }
     pub fn config(text: String) -> Self {
         ActionResult { ok: true, output: format!("captured {} bytes of configuration", text.len()), config: Some(text) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rejects_injected_lines() {
+        let a = |i: &str| Action::SetInterfaceAdmin { interface: i.into(), up: true };
+        assert!(a("Gi1/0/5").validate().is_ok());
+        assert!(a("Port-channel 1").validate().is_ok());
+        assert!(a("Gi1/0/5\nno enable secret").validate().is_err());
+        assert!(a("Gi1/0/5\rreload").validate().is_err());
+        assert!(a("").validate().is_err());
+        assert!(Action::SetAccessVlan { interface: "Gi1".into(), vlan: 4095 }.validate().is_err());
     }
 }

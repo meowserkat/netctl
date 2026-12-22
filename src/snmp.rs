@@ -6,8 +6,9 @@ use crate::config::{Secret, SnmpConfig};
 use crate::model::{ArpEntry, DeviceFacts, Interface, InventoryItem, Neighbor, Poe, Processor, Sensor, Snapshot, Usage, Vlan};
 use anyhow::{Context, Result, anyhow, bail};
 use snmp2::{AsyncSession, Oid, Value, v3};
-use std::collections::BTreeMap;
-use std::time::Duration;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// An owned copy of an SNMP value (snmp2 values borrow the receive buffer).
 #[derive(Debug, Clone)]
@@ -82,7 +83,27 @@ pub struct SnmpClient {
     addr: String,
     cfg: SnmpConfig,
     timeout: Duration,
+    /// Session kept open between the many requests of one poll.
+    idle: Mutex<Option<(Instant, AsyncSession)>>,
+    last_good: Mutex<HashMap<&'static str, BTreeMap<u32, SVal>>>,
 }
+
+#[derive(Clone, Copy)]
+enum Ask {
+    Get,
+    /// GETNEXT on v1, GETBULK otherwise.
+    Next,
+}
+
+struct Reply {
+    error_status: u32,
+    /// `None` marks an object the agent doesn't have.
+    varbinds: Vec<(Vec<u64>, Option<SVal>)>,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("SNMP timeout talking to {0}")]
+struct SnmpTimeout(String);
 
 impl SnmpClient {
     pub fn new(host: &str, cfg: &SnmpConfig) -> Self {
@@ -91,7 +112,7 @@ impl SnmpClient {
         } else {
             format!("{host}:{}", cfg.port)
         };
-        SnmpClient { addr, cfg: cfg.clone(), timeout: Duration::from_secs(cfg.timeout_secs.max(1)) }
+        SnmpClient { addr, cfg: cfg.clone(), timeout: Duration::from_secs(cfg.timeout_secs.max(1)), idle: Default::default(), last_good: Default::default() }
     }
 
     fn is_v1(&self) -> bool {
@@ -130,7 +151,7 @@ impl SnmpClient {
                     }
                 }
                 let mut s = AsyncSession::new_v3(self.addr.as_str(), req_id, sec).await?;
-                tokio::time::timeout(self.timeout, s.init()).await.map_err(|_| anyhow!("snmp v3 engine discovery timed out"))??;
+                tokio::time::timeout(self.timeout, s.init()).await.map_err(|_| SnmpTimeout(format!("{} (v3 engine discovery)", self.addr)))??;
                 Ok(s)
             }
             v => {
@@ -149,82 +170,153 @@ impl SnmpClient {
         }
     }
 
-    /// GET several scalar OIDs. Missing objects are simply absent from the result.
-    pub async fn get(&self, oids: &[&str]) -> Result<BTreeMap<String, SVal>> {
-        let mut sess = self.session(false).await?;
-        let parsed: Vec<Vec<u64>> = oids.iter().map(|o| parse_oid(o)).collect();
-        let mut out = BTreeMap::new();
-        // One OID per request: some agents reject the whole PDU if one OID is unknown (v1).
-        for p in &parsed {
-            let oid = Oid::from(p.as_slice()).map_err(|e| anyhow!("bad oid: {e:?}"))?;
-            let pdu = match tokio::time::timeout(self.timeout, sess.get(&oid)).await {
-                Ok(Ok(pdu)) => pdu,
-                Ok(Err(e)) => {
-                    // Mismatched/stale replies poison the socket; start fresh.
-                    tracing::debug!("snmp get {:?}: {e:?}", p);
-                    sess = self.session(false).await?;
-                    continue;
-                }
-                Err(_) => bail!("SNMP timeout talking to {}", self.addr),
+    /// Send one read request and copy out the reply. UDP loses packets, so a timeout is
+    /// retried once on a fresh socket. `sess` is left ready for the next request.
+    async fn ask(&self, sess: &mut Option<AsyncSession>, kind: Ask, oid: &[u64]) -> Result<Reply> {
+        let oid = Oid::from(oid).map_err(|e| anyhow!("bad oid: {e:?}"))?;
+        let mut timeouts = 0;
+        for _ in 0..4 {
+            // Not left in `sess` while waiting: a late reply to an abandoned request would
+            // answer the next one.
+            let mut s = match sess.take() {
+                Some(s) => s,
+                None => match self.session(false).await {
+                    Ok(s) => s,
+                    // SNMPv3 discovery is a packet that can get lost too.
+                    Err(e) if e.is::<SnmpTimeout>() && timeouts == 0 => {
+                        timeouts += 1;
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                },
             };
-            for (o, v) in pdu.varbinds {
-                if let Some(sv) = SVal::from_value(&v) {
-                    out.insert(oid_parts(&o).iter().map(|x| x.to_string()).collect::<Vec<_>>().join("."), sv);
+            let fut = async {
+                match kind {
+                    Ask::Get => s.get(&oid).await,
+                    Ask::Next if self.is_v1() => s.getnext(&oid).await,
+                    Ask::Next => s.getbulk(&[&oid], 0, 30).await,
+                }
+                .map(|pdu| Reply {
+                    error_status: pdu.error_status as u32,
+                    varbinds: pdu.varbinds.map(|(o, v)| (oid_parts(&o), SVal::from_value(&v))).collect(),
+                })
+            };
+            match tokio::time::timeout(self.timeout, fut).await {
+                Ok(Ok(r)) => {
+                    *sess = Some(s);
+                    return Ok(r);
+                }
+                // SNMPv3 clock resync: ask again on the same session.
+                Ok(Err(snmp2::Error::AuthUpdated)) => *sess = Some(s),
+                Ok(Err(snmp2::Error::RequestIdMismatch)) => {}
+                Ok(Err(e)) => bail!("SNMP error from {}: {e:?}", self.addr),
+                Err(_) => {
+                    timeouts += 1;
+                    if timeouts == 2 {
+                        break;
+                    }
                 }
             }
         }
+        Err(SnmpTimeout(self.addr.clone()).into())
+    }
+
+    /// A session left over from the previous request, if it is recent. Opening one is
+    /// expensive for SNMPv3 (engine discovery plus a megabyte of hashing per password).
+    fn take_idle(&self) -> Option<AsyncSession> {
+        self.idle.lock().unwrap().take().filter(|(at, _)| at.elapsed() < Duration::from_secs(30)).map(|(_, s)| s)
+    }
+
+    fn put_idle(&self, s: Option<AsyncSession>) {
+        if let Some(s) = s {
+            *self.idle.lock().unwrap() = Some((Instant::now(), s));
+        }
+    }
+
+    /// GET several scalar OIDs. Missing objects are simply absent from the result.
+    pub async fn get(&self, oids: &[&str]) -> Result<BTreeMap<String, SVal>> {
+        let mut sess = self.take_idle();
+        let mut out = BTreeMap::new();
+        // One OID per request: some agents reject the whole PDU if one OID is unknown (v1).
+        for p in oids.iter().map(|o| parse_oid(o)) {
+            match self.ask(&mut sess, Ask::Get, &p).await {
+                Ok(r) => {
+                    for (o, v) in r.varbinds {
+                        if let Some(v) = v {
+                            out.insert(o.iter().map(|x| x.to_string()).collect::<Vec<_>>().join("."), v);
+                        }
+                    }
+                }
+                Err(e) if e.is::<SnmpTimeout>() => return Err(e),
+                Err(e) => tracing::debug!("snmp get {p:?}: {e:#}"),
+            }
+        }
+        self.put_idle(sess);
         Ok(out)
     }
 
     /// Walk a subtree. Returns (index suffix after the base OID, value).
     pub async fn walk(&self, base: &str) -> Result<Vec<(Vec<u64>, SVal)>> {
         let base = parse_oid(base);
-        let mut sess = self.session(false).await?;
+        let mut sess = self.take_idle();
         let mut cur = base.clone();
         let mut out = Vec::new();
         'outer: for _ in 0..2000 {
-            let oid = Oid::from(cur.as_slice()).map_err(|e| anyhow!("bad oid: {e:?}"))?;
-            let fut = async {
-                if self.is_v1() { sess.getnext(&oid).await } else { sess.getbulk(&[&oid], 0, 30).await }
-            };
-            let pdu = tokio::time::timeout(self.timeout, fut)
-                .await
-                .map_err(|_| anyhow!("SNMP timeout talking to {}", self.addr))?
-                .map_err(|e| anyhow!("SNMP error from {}: {e:?}", self.addr))?;
-            if pdu.error_status != 0 {
+            let r = self.ask(&mut sess, Ask::Next, &cur).await?;
+            if r.error_status != 0 || r.varbinds.is_empty() {
                 break;
             }
-            let mut last = None;
-            let mut got = 0;
-            for (o, v) in pdu.varbinds {
-                let parts = oid_parts(&o);
+            for (parts, v) in r.varbinds {
                 if !parts.starts_with(&base) || parts <= cur {
                     break 'outer;
                 }
-                got += 1;
-                last = Some(parts.clone());
-                match SVal::from_value(&v) {
-                    Some(sv) => out.push((parts[base.len()..].to_vec(), sv)),
-                    None => break 'outer,
-                }
-            }
-            match last {
-                Some(l) if got > 0 => cur = l,
-                _ => break,
+                let Some(v) = v else { break 'outer };
+                out.push((parts[base.len()..].to_vec(), v));
+                cur = parts;
             }
         }
+        self.put_idle(sess);
         Ok(out)
     }
 
     /// Walk a column and key it by the last index component (ifIndex for IF-MIB).
     async fn column(&self, base: &str) -> BTreeMap<u32, SVal> {
-        match self.walk(base).await {
-            Ok(rows) => rows.into_iter().filter_map(|(idx, v)| Some((*idx.last()? as u32, v))).collect(),
+        self.try_column(base).await.unwrap_or_else(|e| {
+            tracing::debug!("walk {base}: {e:#}");
+            BTreeMap::new()
+        })
+    }
+
+    async fn try_column(&self, base: &str) -> Result<BTreeMap<u32, SVal>> {
+        Ok(self.walk(base).await?.into_iter().filter_map(|(idx, v)| Some((*idx.last()? as u32, v))).collect())
+    }
+
+    /// Like `column`, but when the device doesn't answer, use the last answer. For names and
+    /// types: a port must not change its name (and start a new history) over a lost packet.
+    async fn steady_column(&self, base: &'static str) -> BTreeMap<u32, SVal> {
+        match self.try_column(base).await {
+            Ok(c) => {
+                self.last_good.lock().unwrap().insert(base, c.clone());
+                c
+            }
             Err(e) => {
                 tracing::debug!("walk {base}: {e:#}");
-                BTreeMap::new()
+                self.last_good.lock().unwrap().get(base).cloned().unwrap_or_default()
             }
         }
+    }
+
+    /// An in/out counter pair: 64-bit, or 32-bit if the device has no 64-bit counters.
+    /// `None` when it didn't answer. Falling back to 32-bit then would look like a counter
+    /// reset, and going back like an enormous traffic spike.
+    async fn counters(&self, wide: [&str; 2], narrow: [&str; 2]) -> Option<[BTreeMap<u32, SVal>; 2]> {
+        let mut cols = wide;
+        let mut first = self.try_column(cols[0]).await.ok()?;
+        if first.is_empty() {
+            cols = narrow;
+            first = self.try_column(cols[0]).await.ok()?;
+        }
+        Some([first, self.try_column(cols[1]).await.ok()?])
     }
 
     /// Set ifAdminStatus (1 = up, 2 = down).
@@ -292,28 +384,21 @@ impl SnmpClient {
         }
 
         // Interfaces (IF-MIB). 64-bit counters preferred, 32-bit as fallback.
-        let names = self.column(IF_NAME).await;
-        let descr = self.column(IF_DESCR).await;
+        let names = self.steady_column(IF_NAME).await;
+        let descr = self.steady_column(IF_DESCR).await;
         let alias = self.column(IF_ALIAS).await;
-        let iftype = self.column(IF_TYPE).await;
+        let iftype = self.steady_column(IF_TYPE).await;
         let admin = self.column(IF_ADMIN).await;
         let oper = self.column(IF_OPER).await;
         let last_change = self.column(IF_LAST_CHANGE).await;
         let hspeed = self.column(IF_HIGH_SPEED).await;
         let speed = self.column(IF_SPEED).await;
         let mac = self.column(IF_PHYS).await;
-        let mut hc_in = self.column(IF_HC_IN).await;
-        let mut hc_out = self.column(IF_HC_OUT).await;
-        if hc_in.is_empty() {
-            hc_in = self.column(IF_IN_OCTETS).await;
-            hc_out = self.column(IF_OUT_OCTETS).await;
-        }
-        let mut pk_in = self.column(IF_HC_IN_UCAST).await;
-        let mut pk_out = self.column(IF_HC_OUT_UCAST).await;
-        if pk_in.is_empty() {
-            pk_in = self.column(IF_IN_UCAST).await;
-            pk_out = self.column(IF_OUT_UCAST).await;
-        }
+        let octets = self.counters([IF_HC_IN, IF_HC_OUT], [IF_IN_OCTETS, IF_OUT_OCTETS]).await;
+        let packets = self.counters([IF_HC_IN_UCAST, IF_HC_OUT_UCAST], [IF_IN_UCAST, IF_OUT_UCAST]).await;
+        let counters_lost = octets.is_none();
+        let [hc_in, hc_out] = octets.unwrap_or_default();
+        let [pk_in, pk_out] = packets.unwrap_or_default();
         let in_err = self.column(IF_IN_ERR).await;
         let out_err = self.column(IF_OUT_ERR).await;
         let duplex = self.column(DOT3_DUPLEX).await;
@@ -520,6 +605,9 @@ impl SnmpClient {
         }
 
         let mut warnings = Vec::new();
+        if counters_lost {
+            warnings.push("snmp: the traffic counters didn't answer in time, so this poll has no traffic data".to_string());
+        }
         // The agent answers but hides everything past the system group: Debian/Proxmox ship
         // snmpd with `rocommunity public default -V systemonly`.
         if interfaces.is_empty() && processors.is_empty() && storage.is_empty() && mempools.is_empty() {

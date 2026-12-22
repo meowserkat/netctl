@@ -11,7 +11,7 @@ data_dir = "./data"               # SQLite database, SSH host-key pins
 poll_interval_secs = 300
 poll_concurrency = 16
 retention_days = 30               # raw per-poll samples and events
-history_days = 730                # hourly rollups: graphs up to 2 years, availability
+history_days = 730                # hourly rollups (graphs up to 2 years, availability) and the audit log
 # syslog_listen = "0.0.0.0:514"    # receive syslog from devices (port 514 needs root or CAP_NET_BIND_SERVICE)
 api_token_env = "NETCTL_TOKEN"    # if this variable is set, it is the dashboard password; otherwise see data_dir/access-token
 

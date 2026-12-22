@@ -67,7 +67,9 @@ impl ArubaInstant {
                 .get(format!("{}/rest/show-cmd", self.base))
                 .query(&[("iap_ip_addr", self.vc_ip.as_str()), ("cmd", cmd), ("sid", sid.as_str())])
                 .send()
-                .await?;
+                .await
+                // The URL carries the session id; keep it out of events and logs.
+                .map_err(|e| e.without_url())?;
             let v: Value = r.json().await.unwrap_or(Value::Null);
             if v.get("Status").and_then(|s| s.as_str()) == Some("Success") {
                 return Ok(v.get("Command output").and_then(|s| s.as_str()).unwrap_or("").to_string());

@@ -163,24 +163,26 @@ pub fn init_known_hosts(data_dir: &std::path::Path) {
 }
 
 fn check_pin(host: &str, fingerprint: &str) -> Result<bool> {
-    let Some(path) = KNOWN_HOSTS.lock().unwrap().clone() else { return Ok(true) };
-    let mut map: BTreeMap<String, String> = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
+    // Held throughout: devices connect in parallel, and two of them pinning at once must not
+    // lose each other's entry.
+    let guard = KNOWN_HOSTS.lock().unwrap();
+    let Some(path) = guard.as_ref() else { return Ok(true) };
+    // An unreadable file must not count as empty, or every changed key would be trusted.
+    let mut map: BTreeMap<String, String> = match std::fs::read_to_string(path) {
+        Ok(s) => serde_json::from_str(&s).with_context(|| format!("{} is damaged; fix or delete it", path.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
     match map.get(host) {
         Some(known) if known == fingerprint => Ok(true),
-        Some(known) => {
-            tracing::error!(
-                "SSH host key for {host} changed (was {known}, now {fingerprint}). Remove it from {} if expected.",
-                path.display()
-            );
-            Ok(false)
-        }
+        Some(known) => bail!(
+            "the SSH host key of {host} changed (was {known}, now {fingerprint}). If the device was replaced or reset, remove its line from {}; otherwise someone may be impersonating it",
+            path.display()
+        ),
         None => {
             tracing::info!("pinning SSH host key for {host}: {fingerprint}");
             map.insert(host.to_string(), fingerprint.to_string());
-            std::fs::write(&path, serde_json::to_string_pretty(&map)?)?;
+            crate::crypto::write_private(path, serde_json::to_string_pretty(&map)?.as_bytes())?;
             Ok(true)
         }
     }
@@ -321,8 +323,12 @@ impl SshTarget {
         loop {
             let msg = tokio::time::timeout_at(deadline, ch.wait()).await.map_err(|_| anyhow!("command timed out"))?;
             match msg {
-                Some(ChannelMsg::Data { data }) => out.extend_from_slice(&data),
-                Some(ChannelMsg::ExtendedData { data, .. }) => out.extend_from_slice(&data),
+                Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
+                    out.extend_from_slice(&data);
+                    if out.len() > MAX_OUTPUT {
+                        bail!("the command printed more than {} MB; stopped reading", MAX_OUTPUT >> 20);
+                    }
+                }
                 Some(ChannelMsg::ExitStatus { exit_status }) => exit = Some(exit_status),
                 Some(ChannelMsg::Close) | None => break,
                 _ => {}
@@ -344,7 +350,7 @@ impl SshTarget {
         let ch = h.channel_open_session().await?;
         ch.request_pty(false, "vt100", 511, 200, 0, 0, &[]).await?;
         ch.request_shell(false).await?;
-        let mut cli = Cli { _handle: h, ch, buf: String::new(), timeout: self.timeout() };
+        let mut cli = Cli { _handle: h, ch, buf: String::new(), timeout: self.timeout(), host_prefix: None };
         // Some switches glue a log message onto the first prompt ("sw>#2026-... Login the
         // CLI ..."), so a missing first prompt is not fatal. Login banners can also contain
         // lines that look like prompts. Let the output finish, then press Enter and use the
@@ -378,6 +384,7 @@ impl SshTarget {
                 bail!("could not enter enable mode (wrong enable password, or the user may not run \"enable\")");
             }
         }
+        cli.learn_prompt();
         for cmd in dialect.setup() {
             let _ = cli.send(cmd).await;
         }
@@ -405,6 +412,13 @@ fn method_name(m: MethodKind) -> &'static str {
     }
 }
 
+/// Most output kept from one command.
+const MAX_OUTPUT: usize = 64 << 20;
+/// Longest a single command may keep printing.
+const MAX_COMMAND_TIME: Duration = Duration::from_secs(600);
+/// How long to wait for more output after something that only looks like a prompt.
+const PROMPT_GRACE: Duration = Duration::from_millis(1500);
+
 static PROMPT_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?m)^[\w.\-@()/:~\[\] ]{1,80}(?:\([\w\-/.]+\))?\s?[>#$%]\s*$").unwrap());
 static PASSWORD_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)password:\s*$").unwrap());
@@ -429,6 +443,9 @@ pub struct Cli {
     ch: russh::Channel<client::Msg>,
     buf: String,
     timeout: Duration,
+    /// Start of this device's prompt, learned at login, to tell it from output that looks
+    /// like a prompt.
+    host_prefix: Option<String>,
 }
 
 impl Cli {
@@ -454,6 +471,13 @@ impl Cli {
         self.buf.lines().last().unwrap_or("").trim_end().to_string()
     }
 
+    /// Remember how this device's prompt starts. Only a few characters: IOS shortens long
+    /// hostnames in configuration mode, and the rest of the prompt changes with the mode.
+    fn learn_prompt(&mut self) {
+        let p: String = self.last_prompt().chars().take_while(|c| !matches!(c, '>' | '#' | '$' | '%' | '(' | ' ')).take(8).collect();
+        self.host_prefix = (!p.is_empty()).then_some(p);
+    }
+
     async fn read_until_prompt(&mut self) -> Result<String> {
         self.read_until(&[&PROMPT_RE]).await
     }
@@ -463,11 +487,20 @@ impl Cli {
     async fn read_until(&mut self, pats: &[&Regex]) -> Result<String> {
         self.buf.clear();
         let mut idle = self.timeout;
+        let deadline = tokio::time::Instant::now() + MAX_COMMAND_TIME;
+        // The buffer ends in something shaped like a prompt, but not this device's. A line of
+        // output cut in half can look like that ("... secret 9 $"), so see if more follows.
+        let mut maybe = false;
         loop {
-            match tokio::time::timeout(idle, self.ch.wait()).await {
-                Err(_) => bail!("timed out waiting for prompt; last output: {:?}", tail(&self.buf, 200)),
+            if tokio::time::Instant::now() > deadline || self.buf.len() > MAX_OUTPUT {
+                bail!("the command kept printing for too long; stopped reading");
+            }
+            match tokio::time::timeout(if maybe { PROMPT_GRACE } else { idle }, self.ch.wait()).await {
+                Err(_) if maybe => return Ok(self.buf.clone()),
+                Err(_) => bail!("timed out waiting for prompt; last output: {:?}", crate::secrets::redact(tail(&self.buf, 200))),
                 Ok(None) | Ok(Some(ChannelMsg::Close)) | Ok(Some(ChannelMsg::Eof)) => {
-                    return Ok(std::mem::take(&mut self.buf));
+                    // Returning what arrived so far would pass off half a config as a backup.
+                    bail!("the device closed the connection; last output: {:?}", crate::secrets::redact(tail(&self.buf, 200)));
                 }
                 Ok(Some(ChannelMsg::Data { data })) | Ok(Some(ChannelMsg::ExtendedData { data, .. })) => {
                     let text = String::from_utf8_lossy(&data);
@@ -478,18 +511,25 @@ impl Cli {
                 Ok(Some(_)) => continue,
             }
             let t = tail(&self.buf, 300).to_string();
-            if MORE_RE.is_match(&t) {
-                self.buf = MORE_RE.replace(&self.buf, "").to_string();
+            if let Some(m) = MORE_RE.find(&t) {
+                self.buf.truncate(self.buf.len() - (t.len() - m.start()));
+                maybe = false;
                 self.write(" ").await?;
                 continue;
             }
             if let Some((_, ans)) = CONFIRMS.iter().find(|(re, _)| re.is_match(&t)) {
                 self.write(ans).await?;
+                maybe = false;
                 continue;
             }
             // Only the line the cursor is on can be a prompt; earlier lines are output.
-            if pats.iter().any(|re| re.is_match(last_line(&t))) {
-                return Ok(self.buf.clone());
+            let line = last_line(&t);
+            maybe = false;
+            if pats.iter().any(|re| re.is_match(line)) {
+                if self.host_prefix.as_ref().is_none_or(|p| line.starts_with(p.as_str())) || PASSWORD_RE.is_match(line) {
+                    return Ok(self.buf.clone());
+                }
+                maybe = true;
             }
         }
     }

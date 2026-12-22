@@ -10,7 +10,7 @@ use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 
 const TOKEN_FILE: &str = "access-token";
-const MIN_PASSWORD: usize = 10;
+pub const MIN_PASSWORD: usize = 10;
 
 /// The config file to use when `-c` isn't given: `netctl.toml` in the current folder, or else the
 /// installed one if there is one.
@@ -71,7 +71,7 @@ pub fn token_path(server: &ServerConfig) -> PathBuf {
 
 /// The password the dashboard and HTTP API ask for, or `None` with `allow_no_auth`.
 pub fn access_token(server: &ServerConfig) -> Result<Option<String>> {
-    if let Some(t) = std::env::var(&server.api_token_env).ok().filter(|t| !t.is_empty()) {
+    if let Some(t) = std::env::var(&server.api_token_env).ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty()) {
         return Ok(Some(t));
     }
     if server.allow_no_auth {
@@ -100,7 +100,7 @@ fn stored_token(server: &ServerConfig) -> Result<(String, bool)> {
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let t = random_password();
-            std::fs::create_dir_all(&server.data_dir)?;
+            crate::crypto::create_private_dir(&server.data_dir)?;
             crate::crypto::write_private(&path, t.as_bytes())?;
             Ok((t, true))
         }
@@ -147,7 +147,7 @@ pub fn set_password(cfg: &Config) -> Result<()> {
         println!("New password: {pw}");
     }
     check_password(&pw)?;
-    std::fs::create_dir_all(&cfg.server.data_dir)?;
+    crate::crypto::create_private_dir(&cfg.server.data_dir)?;
     crate::crypto::write_private(&token_path(&cfg.server), pw.as_bytes())?;
     println!("Saved. Restart netctl to use it.");
     Ok(())

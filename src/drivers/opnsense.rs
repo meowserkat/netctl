@@ -1,7 +1,7 @@
 //! OPNsense via its REST API (HTTP basic auth with an API key + secret, created under
 //! System → Access → Users → API keys).
 
-use super::{Driver, base_url, http_client, j, method, raw_request, unsupported};
+use super::{Driver, base_url, enc, http_client, j, method, raw_request, unsupported};
 use crate::config::DeviceConfig;
 use crate::model::{Action, ActionResult, FirewallRule, Interface, Snapshot};
 use anyhow::{Result, bail};
@@ -136,7 +136,7 @@ impl Driver for Opnsense {
         }
         match action {
             Action::SetFirewallRuleEnabled { id, enabled } => {
-                let r = self.post(&format!("firewall/filter/toggleRule/{id}/{}", if *enabled { 1 } else { 0 }), json!({})).await?;
+                let r = self.post(&format!("firewall/filter/toggleRule/{}/{}", enc(id), if *enabled { 1 } else { 0 }), json!({})).await?;
                 let a = self.post("firewall/filter/apply", json!({})).await?;
                 Ok(ActionResult::ok(format!("toggle: {r}\napply: {a}")))
             }

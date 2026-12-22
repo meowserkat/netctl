@@ -75,11 +75,12 @@ fn log_filter() -> tracing_subscriber::EnvFilter {
 async fn run_server(engine: std::sync::Arc<engine::Engine>, token: Option<String>, shutdown: impl Future<Output = ()>) -> Result<()> {
     let listen = engine.cfg.server.listen.clone();
     let listener = tokio::net::TcpListener::bind(&listen).await.with_context(|| format!("binding {listen}"))?;
+    warn_exposed(&listen, token.as_deref());
     engine.spawn_background();
     tracing::info!("netctl {} listening on http://{listen} ({} devices)", env!("CARGO_PKG_VERSION"), engine.names().len());
-    let app = web::router(web::AppState { engine, token });
+    let app = web::router(web::AppState { engine, token, limiter: Default::default() });
     let (tx, mut rx) = tokio::sync::watch::channel(false);
-    let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+    let server = axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).with_graceful_shutdown(async move {
         let _ = rx.wait_for(|stop| *stop).await;
     });
     tokio::select! {
@@ -92,6 +93,32 @@ async fn run_server(engine: std::sync::Arc<engine::Engine>, token: Option<String
         } => {}
     }
     Ok(())
+}
+
+/// Point out settings that leave the dashboard open to others on the network.
+fn warn_exposed(listen: &str, token: Option<&str>) {
+    let local = listen.starts_with("127.") || listen.starts_with("localhost") || listen.starts_with("[::1]");
+    match token {
+        None if !local => tracing::warn!("no API token is set and {listen} is reachable from the network: anyone there can control your devices"),
+        Some(t) if t.len() < setup::MIN_PASSWORD => tracing::warn!("the dashboard password is short and could be guessed; use a longer one"),
+        _ => {}
+    }
+    if !local {
+        tracing::info!("traffic to {listen} is not encrypted; put a TLS reverse proxy in front if you don't trust the network");
+    }
+}
+
+/// Ctrl+C, or SIGTERM from systemd and Docker.
+async fn shutdown_signal() {
+    let ctrl_c = async { let _ = tokio::signal::ctrl_c().await; };
+    #[cfg(unix)]
+    {
+        if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            tokio::select! { _ = ctrl_c => {}, _ = term.recv() => {} }
+            return;
+        }
+    }
+    ctrl_c.await;
 }
 
 #[tokio::main]
@@ -127,7 +154,7 @@ async fn main() -> Result<()> {
     match cmd {
         Cmd::Serve => {
             let token = setup::access_token(&engine.cfg.server)?;
-            run_server(engine, token, async { let _ = tokio::signal::ctrl_c().await; }).await?;
+            run_server(engine, token, shutdown_signal()).await?;
         }
         Cmd::Check { device } => {
             let names: Vec<String> = match device {

@@ -300,6 +300,11 @@ pub fn http_client(cfg: &DeviceConfig, cookies: bool) -> Result<reqwest::Client>
         .connect_timeout(Duration::from_secs(10))
         .no_proxy()
         .cookie_store(cookies)
+        // Never follow a device to another host: some requests carry credentials in the body.
+        .redirect(reqwest::redirect::Policy::custom(|a| {
+            let same = a.previous().last().is_some_and(|p| p.scheme() == a.url().scheme() && p.host_str() == a.url().host_str() && p.port_or_known_default() == a.url().port_or_known_default());
+            if a.previous().len() < 5 && same { a.follow() } else { a.stop() }
+        }))
         .user_agent(concat!("netctl/", env!("CARGO_PKG_VERSION")));
     if !cfg.verify_tls {
         b = b.danger_accept_invalid_certs(true).danger_accept_invalid_hostnames(true);
@@ -321,13 +326,20 @@ pub async fn raw_request(
         Some(b) => req.json(b),
         None => req,
     };
-    let resp = req.send().await?;
+    let resp = req.send().await.map_err(|e| e.without_url())?;
     let status = resp.status();
-    let text = resp.text().await?;
+    let text = resp.text().await.map_err(|e| e.without_url())?;
     let pretty = serde_json::from_str::<serde_json::Value>(&text)
         .map(|v| serde_json::to_string_pretty(&v).unwrap_or(text.clone()))
         .unwrap_or(text);
     Ok(ActionResult { ok: status.is_success(), output: format!("HTTP {status}\n{pretty}"), config: None })
+}
+
+/// Escape one path segment or query value.
+pub fn enc(s: &str) -> String {
+    s.bytes()
+        .map(|b| if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') { (b as char).to_string() } else { format!("%{b:02X}") })
+        .collect()
 }
 
 pub fn method(m: &str) -> Result<reqwest::Method> {
