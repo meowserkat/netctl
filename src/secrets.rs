@@ -4,8 +4,10 @@
 //! `{"stored": "..."}` (the masked value the edit form got back) and `{"value": ""}`;
 //! both mean "keep what is stored".
 
-use anyhow::Result;
+use anyhow::{Result, bail};
+use regex::Regex;
 use serde_json::{Map, Value};
+use std::sync::LazyLock;
 
 fn secret_kind(v: &Value) -> Option<(&str, &Value)> {
     let o = v.as_object()?;
@@ -17,39 +19,48 @@ fn secret_kind(v: &Value) -> Option<(&str, &Value)> {
 }
 
 /// Encrypt plaintext secrets in `new` and fill "keep" markers from `old` (same path).
-pub fn seal(new: &mut Value, old: Option<&Value>) -> Result<()> {
+/// Returns how many stored secrets were kept.
+pub fn seal(new: &mut Value, old: Option<&Value>) -> Result<usize> {
+    let mut kept = 0;
     if let Some((kind, val)) = secret_kind(new) {
         let text = val.as_str().unwrap_or("");
         let keep = kind == "stored" || (kind == "value" && text.is_empty());
         *new = if keep {
             match old {
-                Some(o) if secret_kind(o).is_some() => o.clone(),
+                Some(o) if secret_kind(o).is_some() => {
+                    kept += 1;
+                    o.clone()
+                }
                 _ => Value::Null,
             }
         } else if kind == "value" {
             serde_json::json!({ "enc": crate::crypto::encrypt(text)? })
+        } else if matches!(kind, "env" | "file") && old != Some(&*new) {
+            // Otherwise anyone signed in could have netctl send any file or environment
+            // variable of the server to a "device" of their choosing.
+            bail!("{{ {kind} = ... }} secrets can only be set in netctl.toml");
         } else {
             new.clone()
         };
-        return Ok(());
+        return Ok(kept);
     }
     match new {
         Value::Object(map) => {
             let keys: Vec<String> = map.keys().cloned().collect();
             for k in keys {
                 let o = old.and_then(|o| o.get(&k));
-                seal(map.get_mut(&k).unwrap(), o)?;
+                kept += seal(map.get_mut(&k).unwrap(), o)?;
             }
             map.retain(|_, v| !v.is_null());
         }
         Value::Array(items) => {
             for (i, it) in items.iter_mut().enumerate() {
-                seal(it, old.and_then(|o| o.get(i)))?;
+                kept += seal(it, old.and_then(|o| o.get(i)))?;
             }
         }
         _ => {}
     }
-    Ok(())
+    Ok(kept)
 }
 
 /// Replace secrets with a description that never contains the secret itself.
@@ -73,10 +84,61 @@ pub fn mask(v: &mut Value) {
     }
 }
 
+/// Hide passwords, communities and keys in CLI lines, configs and API replies, for the
+/// audit log. Errs on the side of hiding too much.
+pub fn redact(text: &str) -> String {
+    const WORDS: &str = "password|passwd|passphrase|secret|community|psksecret|pre-shared-key|ppk-secret|key-string|private-key|wpa-psk|api[-_]?key|api[-_]?secret|api[-_]?token|access[-_]?token|client[-_]?secret|cipassword";
+    static JSON: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r#"(?i)("[\w-]*(?:{WORDS}|passwd|token)[\w-]*\\?"\s*:\s*\\?")[^"\\]+"#)).unwrap());
+    static XML: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"(?i)(<[\w-]*(?:{WORDS})[\w-]*>)[^<]+")).unwrap());
+    // "password 7 0822455D", "secret 9 $9$...", "set psksecret ENC abc", "community public RO"
+    static CLI: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r#"(?i)((?:^|[\s"])(?:[\w-]*-)?(?:{WORDS})[ \t:=]+(?:(?:\d{{1,2}}|ENC|sha256|sha512|encrypted)[ \t]+)?)[^\s"\\]+"#)).unwrap());
+    static SNMPV3: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b((?:auth[ \t]+(?:md5|sha[\w-]*(?:[ \t]+\d{3})?)|priv[ \t]+(?:des|3des|aes[\w-]*(?:[ \t]+\d{3})?))[ \t]+)\S+").unwrap());
+    static KEYS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b((?:tacacs|radius|server)[\w-]*[^\n]*?[ \t]key[ \t]+(?:\d{1,2}[ \t]+)?|crypto isakmp key[ \t]+(?:\d[ \t]+)?)\S+").unwrap());
+    let mut out = text.to_string();
+    for re in [&JSON, &XML, &SNMPV3, &KEYS, &CLI] {
+        out = re.replace_all(&out, "${1}***").into_owned();
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn redacts_audit_text() {
+        for (line, gone) in [
+            ("username admin privilege 15 secret 9 $9$abc", "$9$abc"),
+            ("enable password hunter2", "hunter2"),
+            ("line vty 0 4\n password 7 0822455D0A16", "0822455D0A16"),
+            ("snmp-server community s3cr3t RO", "s3cr3t"),
+            ("snmp-server user u g v3 auth sha AuthPw1 priv aes 128 PrivPw1", "AuthPw1"),
+            ("snmp-server user u g v3 auth sha AuthPw1 priv aes 128 PrivPw1", "PrivPw1"),
+            ("set psksecret ENC abcDEF==", "abcDEF"),
+            ("radius-server host 10.0.0.1 key 7 13061E010803", "13061E010803"),
+            ("crypto isakmp key 0 vpnkey address 0.0.0.0", "vpnkey"),
+            (r#"{"type":"push_config","lines":["enable secret topsecret"],"save":true}"#, "topsecret"),
+            (r#"{"type":"api_request","body":{"password":"pw123","name":"x"}}"#, "pw123"),
+            ("<password>xmlpw</password>", "xmlpw"),
+        ] {
+            let r = redact(line);
+            assert!(!r.contains(gone), "{line} -> {r}");
+            assert!(r.contains("***"));
+        }
+        let plain = "interface GigabitEthernet1/0/5\n description printer\n switchport access vlan 30";
+        assert_eq!(redact(plain), plain);
+        // The action stays readable JSON.
+        serde_json::from_str::<Value>(&redact(r#"{"type":"push_config","lines":["enable secret topsecret"],"save":true}"#)).unwrap();
+    }
+
+    #[test]
+    fn server_side_secrets_only_from_config() {
+        let mut new = json!({"snmp": {"community": {"file": "/etc/shadow"}}});
+        assert!(seal(&mut new, None).is_err());
+        let mut new = json!({"snmp": {"community": {"env": "NETCTL_TOKEN"}}});
+        assert!(seal(&mut new, Some(&json!({"snmp": {"community": {"env": "COMM"}}}))).is_err());
+    }
 
     #[test]
     fn seal_and_mask() {
@@ -87,7 +149,7 @@ mod tests {
             "ssh": {"username": "a", "password": {"value": ""}, "enable_password": {"value": "en4ble"}},
             "snmp": {"community": {"stored": "env:COMM"}, "write_community": {"value": ""}}
         });
-        seal(&mut new, Some(&old)).unwrap();
+        assert_eq!(seal(&mut new, Some(&old)).unwrap(), 2, "two stored secrets kept");
         assert_eq!(new["ssh"]["password"], json!({"enc": "v1:OLD"}), "blank keeps old");
         assert_eq!(new["snmp"]["community"], json!({"env": "COMM"}), "masked value keeps old");
         assert!(new["snmp"].get("write_community").is_none(), "blank with nothing stored is dropped");

@@ -6,6 +6,45 @@ and **Known limitations** so nothing is undocumented.
 
 ---
 
+## 0.0.11 — 2026-12-22
+
+A security, bug and performance review. No settings need changing. The first start after the
+upgrade adds database indexes, which can take a little while on a large database.
+
+### Security
+- **A malformed syslog packet could stop the syslog receiver** until netctl was restarted. Anyone who could reach the syslog port could send one.
+- **SSH host key pins could be lost.** Devices polled at the same moment overwrote each other's entries in `known_hosts.json`, and a damaged file counted as empty, so a changed key could be trusted without a warning. Pins are now written one at a time, a damaged file is refused, and the error says which key changed and what to do.
+- **Saved passwords stay with the address they were entered for.** Changing a device's address, a port or its TLS checking (or testing with a different one) while leaving the password fields blank used to send the saved credentials to the new address. netctl now asks for them again.
+- `{ file = ... }` and `{ env = ... }` secrets are only accepted from `netctl.toml`. Through the web API they could be used to send files from the server to another machine.
+- **Passwords, communities and keys are masked in new audit log entries.** Entries already in the log are not changed.
+- The database holds configuration backups, so it is now readable only by its owner, and so is a newly created data folder.
+- After 20 wrong API tokens within a minute, an address is refused for a minute. A warning is logged for a short token, and for running without one on a network address.
+- With `allow_no_auth`, commands sent by other web sites open in your browser are refused.
+- Port names, descriptions and rule ids that contain line breaks are refused, since they could add commands to an SSH session. A FortiGate API path can no longer redirect the token to another host, and netctl no longer follows a device's redirects to other hosts.
+
+### Fixed
+- **Incomplete configuration backups.** If a connection dropped partway, or the device paused in the middle of a line that looked like a prompt (such as `secret 9 $`), the part received so far was saved as a good backup. Now it is read to the end, or reported as failed.
+- **False traffic spikes after a lost SNMP packet.** One lost reply made netctl switch to the 32-bit counters for a poll. Lost requests are now retried, and if the counters still don't answer, that poll has no traffic data and a warning says so. Ports also keep their names when the name table doesn't answer.
+- A failed scheduled backup was only retried at the next scheduled time. It is now retried after an hour, then less often.
+- If the encryption key file existed but couldn't be read, netctl replaced it, which made every saved credential unreadable. It now stops with an error.
+- Proxmox VM power actions over SSH could run twice and hid the reason for a failure.
+- The dashboard's 30-second refresh could replace the page you had just opened, for example while adding a device.
+- Editing a device in the dashboard dropped its SSH key file and timeouts.
+- A deleted or edited device could be written back by a poll that was still running.
+- Unknown `/api/` addresses return 404 instead of the dashboard page.
+
+### Changed
+- **Much faster dashboard.** The latest poll results and port rates are kept in memory, and database lookups use indexes. With 20 devices, 960 ports and 10 days of history, the device list went from 348 ms to 2 ms and the ports page from 341 ms to 5 ms.
+- SNMP polls reuse one session instead of opening one per table. A test poll went from 306 to 95 ms with SNMP v2c, and from 631 to 84 ms with v3.
+- Syslog messages are stored in batches, and the newest million are kept.
+- Audit entries older than `history_days` (2 years by default) are deleted; they used to be kept forever.
+- At most 8 backups run at the same time. SIGTERM (systemd, Docker) now shuts netctl down cleanly.
+- The release binary is about 30% smaller.
+
+### Known limitations
+- netctl still serves plain HTTP. Put a TLS reverse proxy in front of it on networks you don't trust.
+- `chrono`, a date library netctl uses, is no longer maintained (RUSTSEC-2026-0543). It has no known vulnerability. None of the other dependencies has an open security advisory.
+
 ## 0.0.10 — 2026-12-21
 
 ### Changed

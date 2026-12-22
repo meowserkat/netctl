@@ -48,6 +48,32 @@ enum Cmd {
     Exec { device: String, action: String },
 }
 
+/// Point out settings that leave the dashboard open to others on the network.
+fn warn_exposed(listen: &str, token: Option<&str>) {
+    let local = listen.starts_with("127.") || listen.starts_with("localhost") || listen.starts_with("[::1]");
+    match token {
+        None if !local => tracing::warn!("no API token is set and {listen} is reachable from the network: anyone there can control your devices"),
+        Some(t) if t.len() < 16 => tracing::warn!("the API token is short and could be guessed; use a long random one, e.g. from: openssl rand -hex 24"),
+        _ => {}
+    }
+    if !local {
+        tracing::info!("traffic to {listen} is not encrypted; put a TLS reverse proxy in front if you don't trust the network");
+    }
+}
+
+/// Ctrl+C, or SIGTERM from systemd and Docker.
+async fn shutdown_signal() {
+    let ctrl_c = async { let _ = tokio::signal::ctrl_c().await; };
+    #[cfg(unix)]
+    {
+        if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            tokio::select! { _ = ctrl_c => {}, _ = term.recv() => {} }
+            return;
+        }
+    }
+    ctrl_c.await;
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -70,15 +96,16 @@ async fn main() -> Result<()> {
 
     match cli.cmd {
         Cmd::Serve => {
-            let token = std::env::var(&engine.cfg.server.api_token_env).ok().filter(|t| !t.is_empty());
+            let token = std::env::var(&engine.cfg.server.api_token_env).ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
             if token.is_none() && !engine.cfg.server.allow_no_auth {
                 bail!(
                     "set the {} environment variable to an API token (or allow_no_auth = true for a lab)",
                     engine.cfg.server.api_token_env
                 );
             }
+            warn_exposed(&engine.cfg.server.listen, token.as_deref());
             engine.spawn_background();
-            let app = web::router(web::AppState { engine: engine.clone(), token });
+            let app = web::router(web::AppState { engine: engine.clone(), token, limiter: Default::default() });
             let listener = tokio::net::TcpListener::bind(&engine.cfg.server.listen)
                 .await
                 .with_context(|| format!("binding {}", engine.cfg.server.listen))?;
@@ -88,7 +115,7 @@ async fn main() -> Result<()> {
                 engine.cfg.server.listen,
                 engine.names().len()
             );
-            axum::serve(listener, app).with_graceful_shutdown(async { let _ = tokio::signal::ctrl_c().await; }).await?;
+            axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).with_graceful_shutdown(shutdown_signal()).await?;
         }
         Cmd::Check { device } => {
             let names: Vec<String> = match device {

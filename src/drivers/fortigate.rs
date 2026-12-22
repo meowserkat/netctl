@@ -1,7 +1,7 @@
 //! FortiGate via the FortiOS REST API (`Authorization: Bearer <api token>`).
 //! Create the token under System → Administrators → Create New → REST API Admin.
 
-use super::{Driver, base_url, http_client, j, method, raw_request, unsupported};
+use super::{Driver, base_url, enc, http_client, j, method, raw_request, unsupported};
 use crate::config::DeviceConfig;
 use crate::model::{Action, ActionResult, Client, FirewallRule, Interface, ManagedDevice, Neighbor, Snapshot};
 use anyhow::{Result, bail};
@@ -25,7 +25,8 @@ impl FortiGate {
 
     fn req(&self, m: reqwest::Method, path: &str) -> Result<reqwest::RequestBuilder> {
         let Some(t) = &self.token else { return unsupported() };
-        Ok(self.http.request(m, format!("{}{path}", self.base)).bearer_auth(t))
+        // The slash matters: "https://fw" + ".evil.com/" would send the token elsewhere.
+        Ok(self.http.request(m, format!("{}/{}", self.base, path.trim_start_matches('/'))).bearer_auth(t))
     }
 
     async fn get(&self, path: &str) -> Result<Value> {
@@ -182,7 +183,6 @@ impl Driver for FortiGate {
         if self.token.is_none() {
             return unsupported();
         }
-        let enc = |s: &str| s.replace('/', "%2F").replace(' ', "%20");
         match action {
             Action::SetInterfaceAdmin { interface, up } => {
                 self.write(

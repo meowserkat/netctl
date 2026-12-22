@@ -18,12 +18,34 @@ pub struct Engine {
     /// Devices added in the dashboard (stored encrypted in `<data_dir>/devices.toml`).
     app_devices: RwLock<BTreeSet<String>>,
     pub store: Arc<Store>,
-    /// Last scheduled backup attempt per device (unix seconds), to space out retries.
-    backup_attempts: Mutex<HashMap<String, i64>>,
+    /// Outcome of recent scheduled backups per device, to space out retries.
+    backup_tries: std::sync::Mutex<HashMap<String, BackupTry>>,
+    /// Limits how many backups run at once.
+    backup_slots: Semaphore,
+    /// One poll per device at a time.
+    poll_locks: std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// Serialises actions per device so two changes never interleave on one CLI.
     locks: std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// Serialises writes of devices.toml.
     save_lock: Mutex<()>,
+}
+
+/// Scheduled backup bookkeeping for one device (unix seconds).
+#[derive(Debug, Clone, Copy, Default)]
+struct BackupTry {
+    /// Last run that needs no retry (saved, unchanged, or not supported by the device).
+    done: Option<i64>,
+    /// After failures: don't try again before this time.
+    retry_at: i64,
+    failures: u32,
+}
+
+impl BackupTry {
+    /// Retry after an hour, then less and less often, at least daily.
+    fn failed(&mut self, now: i64) {
+        self.retry_at = now + (3600i64 << self.failures.min(5)).min(86400);
+        self.failures += 1;
+    }
 }
 
 #[derive(serde::Deserialize, serde::Serialize, Default)]
@@ -34,7 +56,7 @@ struct DeviceFile {
 
 impl Engine {
     pub fn new(cfg: Config) -> Result<Arc<Engine>> {
-        std::fs::create_dir_all(&cfg.server.data_dir).with_context(|| format!("creating {}", cfg.server.data_dir.display()))?;
+        crate::crypto::create_private_dir(&cfg.server.data_dir)?;
         crate::ssh::init_known_hosts(&cfg.server.data_dir);
         crate::crypto::init(&cfg.server.data_dir)?;
         let store = Arc::new(Store::open(&cfg.server.data_dir.join("netctl.db"))?.with_raw_days(cfg.server.retention_days));
@@ -62,7 +84,9 @@ impl Engine {
             nodes: RwLock::new(nodes),
             app_devices: RwLock::new(app_devices),
             store,
-            backup_attempts: Mutex::new(HashMap::new()),
+            backup_tries: Default::default(),
+            backup_slots: Semaphore::new(8),
+            poll_locks: Default::default(),
             locks: std::sync::Mutex::new(HashMap::new()),
             save_lock: Mutex::new(()),
         }))
@@ -98,8 +122,13 @@ impl Engine {
     /// (`{"value": "..."}`) are encrypted, blank ones keep the previous value.
     fn prepare_device(&self, mut input: Value, existing: Option<&crate::config::DeviceConfig>) -> Result<crate::config::DeviceConfig> {
         let old = existing.map(serde_json::to_value).transpose()?;
-        crate::secrets::seal(&mut input, old.as_ref())?;
+        let kept = crate::secrets::seal(&mut input, old.as_ref())?;
         let d: crate::config::DeviceConfig = serde_json::from_value(input).context("invalid device settings")?;
+        // Stored secrets only ever go to the address they were entered for. Without this,
+        // pointing a device at another host would hand its password over.
+        if kept > 0 && existing.is_some_and(|old| destination(old) != destination(&d)) {
+            bail!("the address, a port or TLS checking changed, so enter this device's passwords and keys again");
+        }
         crate::config::validate_device(&d)?;
         Ok(d)
     }
@@ -130,7 +159,12 @@ impl Engine {
             nodes.insert(name.clone(), node);
             self.app_devices.write().unwrap().insert(name.clone());
         }
-        self.save_app_devices().await?;
+        if let Err(e) = self.save_app_devices().await {
+            // Don't show a device that would be gone after a restart.
+            self.nodes.write().unwrap().remove(&name);
+            self.app_devices.write().unwrap().remove(&name);
+            return Err(e);
+        }
         self.store.audit(&name, "add device", true, "", actor)?;
         self.store.event(&name, "info", &format!("device added by {actor}"))?;
         let me = self.clone();
@@ -165,6 +199,7 @@ impl Engine {
         self.nodes.write().unwrap().remove(name);
         self.app_devices.write().unwrap().remove(name);
         self.save_app_devices().await?;
+        self.store.forget(name)?;
         self.store.audit(name, "delete device", true, "", actor)?;
         Ok(())
     }
@@ -195,8 +230,14 @@ impl Engine {
     }
 
     pub async fn poll_one(&self, name: &str) -> Result<()> {
+        let lock = self.poll_locks.lock().unwrap().entry(name.to_string()).or_default().clone();
+        let _guard = lock.lock().await;
         let node = self.node(name)?;
         let res = node.poll().await;
+        // Deleted or edited while we were polling: the result is about the old settings.
+        if !self.node(name).is_ok_and(|n| Arc::ptr_eq(&n, &node)) {
+            return Ok(());
+        }
         if let Err(e) = &res {
             tracing::warn!("poll {name}: {e:#}");
         }
@@ -223,11 +264,12 @@ impl Engine {
 
     /// Run an action with audit logging. Backups are stored and retention applied.
     pub async fn execute(&self, name: &str, action: &Action, actor: &str) -> Result<ActionResult> {
+        action.validate()?;
         let node = self.node(name)?;
         let lock = self.lock_for(name);
         let _guard = lock.lock().await;
         let res = node.execute(action).await;
-        let summary = serde_json::to_string(action).unwrap_or_default();
+        let summary = crate::secrets::redact(&serde_json::to_string(action).unwrap_or_default());
         match &res {
             Ok(r) => self.store.audit(name, &summary, r.ok, &r.output, actor)?,
             Err(e) => self.store.audit(name, &summary, false, &format!("{e:#}"), actor)?,
@@ -242,6 +284,7 @@ impl Engine {
     /// Pull and store a configuration backup. Returns the new backup id, or None when the
     /// config was unchanged and the policy skips duplicates.
     pub async fn backup(&self, name: &str, trigger: &str) -> Result<Option<i64>> {
+        let _slot = self.backup_slots.acquire().await?;
         let policy = self.backup_policy(name);
         let r = self.execute(name, &Action::BackupConfig, trigger).await?;
         let Some(cfg) = r.config else { bail!("driver returned no configuration") };
@@ -259,15 +302,15 @@ impl Engine {
     }
 
     /// Is a scheduled backup due for this device?
-    fn backup_due(&self, policy: &BackupPolicy, last_backup: Option<i64>, last_attempt: Option<i64>, now: i64) -> bool {
+    fn backup_due(&self, policy: &BackupPolicy, last_backup: Option<i64>, tries: BackupTry, now: i64) -> bool {
         if !policy.enabled {
             return false;
         }
-        // Don't hammer a device whose backups fail: retry at most hourly.
-        if last_attempt.is_some_and(|a| now - a < 3600) {
+        // Don't hammer a device whose backups fail.
+        if now < tries.retry_at {
             return false;
         }
-        let reference = last_backup.max(last_attempt).unwrap_or(0);
+        let reference = last_backup.max(tries.done).unwrap_or(0);
         if !policy.at.is_empty() {
             // Most recent scheduled slot (today or yesterday) at or before now.
             let today = Local::now().date_naive();
@@ -293,17 +336,25 @@ impl Engine {
         for name in self.names() {
             let policy = self.backup_policy(&name);
             let last = self.store.last_backup_ts(&name).ok().flatten();
-            let attempt = self.backup_attempts.lock().await.get(&name).copied();
-            if !self.backup_due(&policy, last, attempt, now) {
-                continue;
+            {
+                let mut tries = self.backup_tries.lock().unwrap();
+                let t = tries.entry(name.clone()).or_default();
+                if !self.backup_due(&policy, last, *t, now) {
+                    continue;
+                }
+                // Count it as failed until it succeeds, so the next tick doesn't start another.
+                t.failed(now);
             }
-            self.backup_attempts.lock().await.insert(name.clone(), now);
             let me = self.clone();
             tokio::spawn(async move {
+                let done = || {
+                    me.backup_tries.lock().unwrap().insert(name.clone(), BackupTry { done: Some(now), ..Default::default() });
+                };
                 match me.backup(&name, "schedule").await {
-                    Ok(_) => {}
+                    Ok(_) => done(),
                     Err(e) if format!("{e:#}").contains("is not supported") => {
                         // Device has no way to export its config (e.g. SNMP-only); stay quiet.
+                        done();
                         tracing::debug!("{name}: no backup method: {e:#}");
                     }
                     Err(e) => {
@@ -347,29 +398,56 @@ impl Engine {
         let me = self.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(3600));
+            let mut hour = 0u64;
             loop {
                 tick.tick().await;
-                // Roll up before pruning so no raw hour is lost.
-                loop {
-                    match me.store.rollup() {
-                        Ok(n) if n > 0 => tokio::task::yield_now().await,
-                        Ok(_) => break,
-                        Err(e) => {
-                            tracing::warn!("rolling up samples: {e:#}");
-                            break;
-                        }
-                    }
-                }
-                if let Err(e) = me.store.prune_samples(me.cfg.server.retention_days, me.cfg.server.history_days) {
-                    tracing::warn!("pruning samples: {e:#}");
-                }
-                for name in me.names() {
-                    let p = me.backup_policy(&name);
-                    let _ = me.store.prune_backups(&name, p.keep_last, p.max_age_days);
-                }
+                let daily = hour % 24 == 0;
+                hour += 1;
+                let me = me.clone();
+                // Database work can take seconds; keep it off the threads serving the dashboard.
+                let _ = tokio::task::spawn_blocking(move || me.housekeeping(daily)).await;
             }
         });
     }
+
+    /// Hourly rollup and pruning.
+    fn housekeeping(&self, daily: bool) {
+        // Roll up before pruning so no raw hour is lost.
+        loop {
+            match self.store.rollup() {
+                Ok(n) if n > 0 => std::thread::yield_now(),
+                Ok(_) => break,
+                Err(e) => {
+                    tracing::warn!("rolling up samples: {e:#}");
+                    break;
+                }
+            }
+        }
+        let cfg = &self.cfg.server;
+        let mut pruned = self.store.prune_samples(cfg.retention_days);
+        if daily {
+            pruned = pruned.and(self.store.prune_history(cfg.retention_days, cfg.history_days));
+        }
+        if let Err(e) = pruned {
+            tracing::warn!("pruning samples: {e:#}");
+        }
+        for name in self.names() {
+            let p = self.backup_policy(&name);
+            let _ = self.store.prune_backups(&name, p.keep_last, p.max_age_days);
+        }
+    }
+}
+
+/// Where a device's credentials are sent, and whether the other end is authenticated.
+fn destination(d: &crate::config::DeviceConfig) -> impl PartialEq + use<> {
+    (
+        d.host.to_lowercase(),
+        d.api_port,
+        d.ssh.as_ref().map(|s| s.port),
+        d.snmp.as_ref().map(|s| s.port),
+        d.omada.as_ref().map(|o| o.base_url.trim_end_matches('/').to_lowercase()),
+        d.verify_tls,
+    )
 }
 
 #[cfg(test)]
@@ -387,11 +465,18 @@ mod tests {
         let e = engine("interval");
         let p = BackupPolicy { interval_hours: 24, ..Default::default() };
         let now = 1_000_000;
-        assert!(e.backup_due(&p, None, None, now));
-        assert!(!e.backup_due(&p, Some(now - 3600), None, now));
-        assert!(e.backup_due(&p, Some(now - 25 * 3600), None, now));
-        assert!(!e.backup_due(&p, Some(now - 25 * 3600), Some(now - 60), now), "recent failed attempt delays retry");
-        assert!(!e.backup_due(&BackupPolicy { enabled: false, ..p }, None, None, now));
+        let none = BackupTry::default();
+        assert!(e.backup_due(&p, None, none, now));
+        assert!(!e.backup_due(&p, Some(now - 3600), none, now));
+        assert!(e.backup_due(&p, Some(now - 25 * 3600), none, now));
+        assert!(!e.backup_due(&p, Some(now - 25 * 3600), BackupTry { done: Some(now - 60), ..none }, now), "unchanged config counts as done");
+        let mut t = none;
+        t.failed(now);
+        assert!(!e.backup_due(&p, Some(now - 25 * 3600), t, now + 60), "a recent failure delays the retry");
+        assert!(e.backup_due(&p, Some(now - 25 * 3600), t, now + 3600), "a failed backup is retried after an hour, not a day");
+        t.failed(now + 3600);
+        assert!(!e.backup_due(&p, Some(now - 25 * 3600), t, now + 2 * 3600), "repeated failures back off");
+        assert!(!e.backup_due(&BackupPolicy { enabled: false, ..p }, None, none, now));
     }
 
     #[test]
@@ -400,8 +485,20 @@ mod tests {
         let now = Local::now().timestamp();
         let p = BackupPolicy { at: vec!["00:00".into()], ..Default::default() };
         // never backed up -> due (midnight today has passed)
-        assert!(e.backup_due(&p, None, None, now));
+        assert!(e.backup_due(&p, None, BackupTry::default(), now));
         // backed up a minute ago -> not due
-        assert!(!e.backup_due(&p, Some(now - 60), None, now));
+        assert!(!e.backup_due(&p, Some(now - 60), BackupTry::default(), now));
+    }
+
+    #[tokio::test]
+    async fn stored_secrets_stay_with_their_address() {
+        let e = engine("retarget");
+        let dev = |host: &str, pw: Value| serde_json::json!({"name": "sw1", "kind": "cisco_ios", "host": host, "ssh": {"username": "a", "password": pw}});
+        let old = e.prepare_device(dev("192.0.2.1", serde_json::json!({"value": "pw"})), None).unwrap();
+        let blank = serde_json::json!({"value": ""});
+        assert!(e.prepare_device(dev("192.0.2.1", blank.clone()), Some(&old)).is_ok());
+        let err = e.prepare_device(dev("192.0.2.66", blank), Some(&old)).unwrap_err().to_string();
+        assert!(err.contains("enter this device's passwords"), "{err}");
+        assert!(e.prepare_device(dev("192.0.2.66", serde_json::json!({"value": "pw"})), Some(&old)).is_ok());
     }
 }

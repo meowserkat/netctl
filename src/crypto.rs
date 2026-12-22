@@ -24,13 +24,19 @@ pub fn init(data_dir: &Path) -> Result<()> {
     if KEY.get().is_some() {
         return Ok(());
     }
-    std::fs::create_dir_all(data_dir)?;
+    create_private_dir(data_dir)?;
     let key = match std::env::var(PASSWORD_ENV).ok().filter(|p| !p.is_empty()) {
         Some(pw) => {
             let salt_path = data_dir.join("master.salt");
             let salt = match std::fs::read(&salt_path) {
                 Ok(s) if s.len() >= 16 => s,
-                _ => {
+                Ok(_) => bail!("{} is corrupt (expected at least 16 bytes)", salt_path.display()),
+                // Only a missing file may be created: replacing one we merely failed to read
+                // would make every stored credential undecryptable.
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(e).with_context(|| format!("reading {}", salt_path.display()));
+                }
+                Err(_) => {
                     let mut s = [0u8; 16];
                     rand::fill(&mut s);
                     write_private(&salt_path, &s)?;
@@ -48,6 +54,9 @@ pub fn init(data_dir: &Path) -> Result<()> {
             match std::fs::read(&path) {
                 Ok(b) if b.len() == 32 => b.try_into().unwrap(),
                 Ok(_) => bail!("{} is corrupt (expected 32 bytes)", path.display()),
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(e).with_context(|| format!("reading {}", path.display()));
+                }
                 Err(_) => {
                     let mut k = [0u8; 32];
                     rand::fill(&mut k);
@@ -90,9 +99,23 @@ pub fn decrypt(enc: &str) -> Result<String> {
     Ok(String::from_utf8(pt)?)
 }
 
+/// Create the data folder, closed to other users. An existing folder keeps its mode.
+pub fn create_private_dir(path: &Path) -> Result<()> {
+    let mut b = std::fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        b.mode(0o700);
+    }
+    b.create(path).with_context(|| format!("creating {}", path.display()))
+}
+
 /// Write a file readable only by the owner, atomically (temp file + rename).
 pub fn write_private(path: &Path, data: &[u8]) -> Result<()> {
     let tmp = path.with_extension("tmp");
+    // A leftover temp file would keep its old permissions.
+    let _ = std::fs::remove_file(&tmp);
     {
         use std::io::Write;
         let mut opts = std::fs::OpenOptions::new();

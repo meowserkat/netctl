@@ -4,7 +4,7 @@ use crate::engine::Engine;
 use crate::model::Action;
 use crate::store::now;
 use axum::body::Body;
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{ConnectInfo, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -14,7 +14,9 @@ use rust_embed::RustEmbed;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[derive(RustEmbed)]
 #[folder = "web/"]
@@ -24,6 +26,7 @@ struct Assets;
 pub struct AppState {
     pub engine: Arc<Engine>,
     pub token: Option<String>,
+    pub limiter: Arc<LoginLimiter>,
 }
 
 type Res = Result<Response, ApiError>;
@@ -77,23 +80,75 @@ pub fn router(state: AppState) -> Router {
         .route("/topology", get(topology))
         .route("/events", get(events))
         .route("/audit", get(audit))
+        .fallback(|| async { ApiError(StatusCode::NOT_FOUND, "no such API endpoint".into()) })
         .layer(middleware::from_fn_with_state(state.clone(), auth));
     Router::new().nest("/api", api).fallback(static_file).with_state(state)
 }
 
-async fn auth(State(st): State<AppState>, req: Request, next: Next) -> Response {
-    if let Some(tok) = &st.token {
-        let given = req
-            .headers()
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .unwrap_or("");
-        if !constant_time_eq(given.as_bytes(), tok.as_bytes()) {
-            return ApiError(StatusCode::UNAUTHORIZED, "missing or wrong API token".into()).into_response();
+/// Slows down guessing of the API token: after too many wrong tokens an address has to wait.
+#[derive(Default)]
+pub struct LoginLimiter(Mutex<HashMap<IpAddr, (u32, Instant)>>);
+
+impl LoginLimiter {
+    const TRIES: u32 = 20;
+    const WINDOW: Duration = Duration::from_secs(60);
+
+    fn blocked(&self, ip: IpAddr) -> bool {
+        self.0.lock().unwrap().get(&ip).is_some_and(|(n, at)| *n >= Self::TRIES && at.elapsed() < Self::WINDOW)
+    }
+
+    fn failed(&self, ip: IpAddr) {
+        let mut m = self.0.lock().unwrap();
+        m.retain(|_, (_, at)| at.elapsed() < Self::WINDOW);
+        let e = m.entry(ip).or_insert((0, Instant::now()));
+        e.0 += 1;
+        if e.0 == Self::TRIES {
+            e.1 = Instant::now();
+            tracing::warn!("{ip}: {} wrong API tokens in a minute; refusing it for a minute", Self::TRIES);
         }
     }
-    next.run(req).await
+}
+
+async fn auth(State(st): State<AppState>, req: Request, next: Next) -> Response {
+    if let Err(e) = authorize(&st, &req) {
+        return e.into_response();
+    }
+    let mut r = next.run(req).await;
+    r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    r.headers_mut().insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    r
+}
+
+fn authorize(st: &AppState, req: &Request) -> Result<(), ApiError> {
+    let hdr = |n: header::HeaderName| req.headers().get(n).and_then(|v| v.to_str().ok());
+    match &st.token {
+        Some(tok) => {
+            let ip = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip().to_canonical());
+            if ip.is_some_and(|ip| st.limiter.blocked(ip)) {
+                return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "too many wrong API tokens; try again in a minute".into()));
+            }
+            let given = hdr(header::AUTHORIZATION).and_then(|v| v.strip_prefix("Bearer "));
+            if !constant_time_eq(given.unwrap_or("").as_bytes(), tok.as_bytes()) {
+                // Opening the page before signing in sends no token; that isn't a guess.
+                if let (Some(ip), Some(_)) = (ip, given) {
+                    st.limiter.failed(ip);
+                }
+                return Err(ApiError(StatusCode::UNAUTHORIZED, "missing or wrong API token".into()));
+            }
+        }
+        // Without a token, any web page open in a browser on this network could send
+        // commands here. Browsers name the page's origin; only accept our own.
+        None if !req.method().is_safe() => {
+            if let Some(origin) = hdr(header::ORIGIN) {
+                let from = origin.split_once("://").map(|(_, h)| h).unwrap_or(origin);
+                if hdr(header::HOST).is_none_or(|h| !h.eq_ignore_ascii_case(from)) {
+                    return Err(ApiError(StatusCode::FORBIDDEN, "request from another web site refused".into()));
+                }
+            }
+        }
+        None => {}
+    }
+    Ok(())
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -103,18 +158,36 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-async fn static_file(uri: axum::http::Uri) -> Response {
+async fn static_file(uri: axum::http::Uri, req_headers: HeaderMap) -> Response {
     let path = uri.path().trim_start_matches('/');
     let path = if path.is_empty() { "index.html" } else { path };
     match Assets::get(path).or_else(|| Assets::get("index.html")) {
         Some(f) => {
             let mime = mime_guess::from_path(if Assets::get(path).is_some() { path } else { "index.html" }).first_or_octet_stream();
-            let mut r = Response::new(Body::from(f.data.into_owned()));
+            // Browsers keep the files but ask each time whether they changed, so an upgrade shows
+            // up at once and a page load doesn't transfer them again.
+            let hash: String = f.metadata.sha256_hash()[..12].iter().map(|b| format!("{b:02x}")).collect();
+            let etag = format!("\"{hash}\"");
+            let same = req_headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()).is_some_and(|v| v.contains(&etag));
+            let mut r = Response::new(if same {
+                Body::empty()
+            } else {
+                match f.data {
+                    std::borrow::Cow::Borrowed(b) => Body::from(b),
+                    std::borrow::Cow::Owned(b) => Body::from(b),
+                }
+            });
+            if same {
+                *r.status_mut() = StatusCode::NOT_MODIFIED;
+            }
+            r.headers_mut().insert(header::ETAG, HeaderValue::from_str(&etag).unwrap());
+            r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+            r.headers_mut().insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
             r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_str(mime.as_ref()).unwrap());
             r.headers_mut().insert("X-Content-Type-Options", HeaderValue::from_static("nosniff"));
             r.headers_mut().insert(
                 "Content-Security-Policy",
-                HeaderValue::from_static("default-src 'self'; style-src 'self'; img-src 'self' data:; frame-ancestors 'none'"),
+                HeaderValue::from_static("default-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"),
             );
             r
         }
@@ -178,7 +251,7 @@ async fn summary(State(st): State<AppState>) -> Res {
             Some(_) => up += 1,
         }
         let reachable = s.as_ref().is_some_and(|s| s.ok);
-        if let Some(sn) = s.and_then(|s| s.snapshot) {
+        if let Some(sn) = s.as_ref().and_then(|s| s.snapshot.as_ref()) {
             ports += sn.interfaces.len();
             for i in &sn.interfaces {
                 // Ports of an unreachable device count as down, as in LibreNMS.
@@ -200,6 +273,7 @@ async fn summary(State(st): State<AppState>) -> Res {
             }
         }
     }
+    let alerts = active_alerts(&st)?;
     ok(json!({
         "devices": st.engine.names().len(), "up": up, "down": down, "pending": pending,
         "ports": ports, "ports_up": ports_up, "ports_down": ports_down, "ports_disabled": ports_disabled,
@@ -207,9 +281,9 @@ async fn summary(State(st): State<AppState>) -> Res {
         "syslog": st.engine.cfg.server.syslog_listen.is_some(),
         "managed": managed, "managed_online": managed_on,
         "clients": clients, "version": env!("CARGO_PKG_VERSION"),
-        "alerts_critical": active_alerts(&st)?.iter().filter(|a| !a.acked() && a.severity == "critical").count(),
-        "alerts_warning": active_alerts(&st)?.iter().filter(|a| !a.acked() && a.severity != "critical").count(),
-        "alerts_acked": active_alerts(&st)?.iter().filter(|a| a.acked()).count(),
+        "alerts_critical": alerts.iter().filter(|a| !a.acked() && a.severity == "critical").count(),
+        "alerts_warning": alerts.iter().filter(|a| !a.acked() && a.severity != "critical").count(),
+        "alerts_acked": alerts.iter().filter(|a| a.acked()).count(),
         "events": st.engine.store.events(None, 15)?,
     }))
 }
@@ -223,7 +297,7 @@ async fn device(State(st): State<AppState>, Path(name): Path<String>) -> Res {
     let mut row = device_row(&st, &name)?;
     let s = st.engine.store.state(&name)?;
     let rates = st.engine.store.current_rates(&name)?;
-    if let Some(snap) = s.and_then(|s| s.snapshot) {
+    if let Some(snap) = s.as_ref().and_then(|s| s.snapshot.as_ref()) {
         let ifs: Vec<Value> = snap
             .interfaces
             .iter()
@@ -261,12 +335,13 @@ async fn device(State(st): State<AppState>, Path(name): Path<String>) -> Res {
     }
     row["first_seen"] = json!(st.engine.store.first_seen(&name)?);
     row["alerts"] = json!(st.engine.store.alerts(Some(&name))?);
+    let policy = st.engine.backup_policy(&name);
     row["backup_policy"] = json!({
-        "enabled": st.engine.backup_policy(&name).enabled,
-        "interval_hours": st.engine.backup_policy(&name).interval_hours,
-        "at": st.engine.backup_policy(&name).at,
-        "keep_last": st.engine.backup_policy(&name).keep_last,
-        "max_age_days": st.engine.backup_policy(&name).max_age_days,
+        "enabled": policy.enabled,
+        "interval_hours": policy.interval_hours,
+        "at": policy.at,
+        "keep_last": policy.keep_last,
+        "max_age_days": policy.max_age_days,
     });
     ok(row)
 }
@@ -346,9 +421,10 @@ struct RangeQ {
 
 impl RangeQ {
     fn range(&self) -> (i64, i64) {
-        let to = self.to.unwrap_or_else(now).min(now() + 60);
+        let to = self.to.unwrap_or_else(now).clamp(0, now() + 60);
         let from = self.from.unwrap_or_else(|| to - self.hours.unwrap_or(24).clamp(1, 24 * 800) * 3600);
-        (from.max(to - 800 * 86400), to.max(from + 60))
+        let from = from.clamp(to - 800 * 86400, to);
+        (from, to.max(from + 60))
     }
 }
 
@@ -382,7 +458,7 @@ fn traffic_ports(snap: &crate::model::Snapshot) -> Vec<String> {
 async fn traffic(State(st): State<AppState>, Path(name): Path<String>, Query(q): Query<RangeQ>) -> Res {
     st.engine.node(&name)?;
     let (from, to) = q.range();
-    let ports = st.engine.store.state(&name)?.and_then(|s| s.snapshot).map(|s| traffic_ports(&s)).unwrap_or_default();
+    let ports = st.engine.store.state(&name)?.and_then(|s| s.snapshot.clone()).map(|s| traffic_ports(&s)).unwrap_or_default();
     ok(st.engine.store.traffic(&name, &ports, from, to)?)
 }
 
@@ -404,8 +480,8 @@ async fn sparks(State(st): State<AppState>, Path(name): Path<String>, Query(q): 
     let (from, to) = q.range();
     let store = &st.engine.store;
     let dev = store.dev_series(&name, from, to)?;
-    let snap = store.state(&name)?.and_then(|s| s.snapshot);
-    let ports = snap.as_ref().map(traffic_ports).unwrap_or_default();
+    let snap = store.state(&name)?.and_then(|s| s.snapshot.clone());
+    let ports = snap.as_deref().map(traffic_ports).unwrap_or_default();
     let thin = |v: Vec<(i64, f64)>| -> Vec<(i64, f64)> {
         let step = v.len().div_ceil(60).max(1);
         v.chunks(step).map(|c| (c[c.len() - 1].0, c.iter().map(|p| p.1).sum::<f64>() / c.len() as f64)).collect()
@@ -431,7 +507,7 @@ async fn sparks(State(st): State<AppState>, Path(name): Path<String>, Query(q): 
 async fn all_ports(State(st): State<AppState>) -> Res {
     let mut out = Vec::new();
     for name in st.engine.names() {
-        let Some(snap) = st.engine.store.state(&name)?.and_then(|s| s.snapshot) else { continue };
+        let Some(snap) = st.engine.store.state(&name)?.and_then(|s| s.snapshot.clone()) else { continue };
         let rates = st.engine.store.current_rates(&name)?;
         for i in &snap.interfaces {
             let mut v = serde_json::to_value(i).unwrap();
@@ -479,7 +555,7 @@ async fn device_log(State(st): State<AppState>, Path(name): Path<String>) -> Res
     let Some(cli) = &node.cli else {
         return ok(json!({"ok": false, "error": "SSH is not set up for this device, so its log buffer can't be read."}));
     };
-    match tokio::time::timeout(std::time::Duration::from_secs(90), cli.device_log()).await {
+    match tokio::time::timeout(Duration::from_secs(90), cli.device_log()).await {
         Ok(Ok(text)) => ok(json!({"ok": true, "command": cli.dialect.log_command(), "text": text})),
         Ok(Err(e)) => ok(json!({"ok": false, "error": format!("{e:#}")})),
         Err(_) => ok(json!({"ok": false, "error": "timed out reading the log"})),
@@ -516,6 +592,7 @@ async fn ack_alert(State(st): State<AppState>, Json(r): Json<AckReq>) -> Res {
 }
 
 async fn action(State(st): State<AppState>, Path(name): Path<String>, Json(a): Json<Action>) -> Res {
+    a.validate().map_err(bad_request)?;
     if matches!(a, Action::BackupConfig) {
         let id = st.engine.backup(&name, "manual").await?;
         return ok(json!({"ok": true, "output": format!("backup saved as #{}", id.unwrap_or_default()), "backup_id": id}));
@@ -525,7 +602,7 @@ async fn action(State(st): State<AppState>, Path(name): Path<String>, Json(a): J
     if a.is_mutating() && r.ok {
         let e = st.engine.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            tokio::time::sleep(Duration::from_secs(3)).await;
             let _ = e.poll_one(&name).await;
         });
     }
@@ -631,11 +708,12 @@ async fn topology(State(st): State<AppState>) -> Res {
     // Aliases so neighbour names (sysName, hostname, IP) resolve to inventory names.
     let mut alias: HashMap<String, String> = HashMap::new();
     let mut snaps = BTreeMap::new();
-    for (name, node) in &st.engine.all_nodes() {
+    let all = st.engine.all_nodes();
+    for (name, node) in &all {
         alias.insert(name.to_lowercase(), name.clone());
         alias.insert(node.cfg.host.to_lowercase(), name.clone());
         if let Some(s) = st.engine.store.state(name)? {
-            if let Some(snap) = s.snapshot {
+            if let Some(snap) = s.snapshot.clone() {
                 if let Some(h) = &snap.facts.hostname {
                     alias.insert(h.to_lowercase(), name.clone());
                     alias.insert(h.split('.').next().unwrap_or(h).to_lowercase(), name.clone());
@@ -656,7 +734,7 @@ async fn topology(State(st): State<AppState>) -> Res {
             .unwrap_or_else(|| n.to_string())
     };
     let mut nodes: BTreeMap<String, Value> = BTreeMap::new();
-    for (name, node) in &st.engine.all_nodes() {
+    for (name, node) in &all {
         let status = snaps.get(name).map(|(ok, _)| if *ok { "up" } else { "down" }).unwrap_or("pending");
         nodes.insert(name.clone(), json!({"id": name, "kind": node.cfg.kind, "status": status, "managed": false}));
     }
@@ -712,4 +790,57 @@ async fn events(State(st): State<AppState>, Query(q): Query<EventQ>) -> Res {
 
 async fn audit(State(st): State<AppState>, Query(q): Query<EventQ>) -> Res {
     ok(st.engine.store.audit_log(q.limit.unwrap_or(200).clamp(1, 5000))?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tower::ServiceExt;
+
+    fn app(tag: &str, token: Option<&str>) -> Router {
+        let dir = std::env::temp_dir().join(format!("netctl-web-{}-{tag}", std::process::id()));
+        let cfg = toml::from_str(&format!("[server]\ndata_dir = {:?}\n", dir.display().to_string())).unwrap();
+        router(AppState { engine: Engine::new(cfg).unwrap(), token: token.map(String::from), limiter: Default::default() })
+    }
+
+    async fn status(app: &Router, method: &str, path: &str, headers: &[(&str, &str)]) -> StatusCode {
+        let mut r = Request::builder().method(method).uri(path).extension(ConnectInfo(SocketAddr::from(([192, 0, 2, 9], 1234))));
+        for (k, v) in headers {
+            r = r.header(*k, *v);
+        }
+        app.clone().oneshot(r.body(Body::empty()).unwrap()).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn token_is_required_and_guessing_is_limited() {
+        let a = app("token", Some("right"));
+        let good = [("authorization", "Bearer right")];
+        assert_eq!(status(&a, "GET", "/api/devices", &good).await, 200);
+        assert_eq!(status(&a, "GET", "/api/nope", &good).await, 404);
+        assert_eq!(status(&a, "GET", "/", &[]).await, 200, "the page itself is public");
+        for _ in 0..30 {
+            assert_eq!(status(&a, "GET", "/api/devices", &[]).await, 401, "no token is not a guess");
+        }
+        for _ in 0..20 {
+            assert_eq!(status(&a, "GET", "/api/devices", &[("authorization", "Bearer wrong")]).await, 401);
+        }
+        assert_eq!(status(&a, "GET", "/api/devices", &good).await, 429);
+    }
+
+    #[tokio::test]
+    async fn cross_site_requests_refused_without_token() {
+        let a = app("csrf", None);
+        let run = "/api/backups/run-all";
+        assert_eq!(status(&a, "POST", run, &[("host", "netctl:8080"), ("origin", "http://evil.example")]).await, 403);
+        assert_eq!(status(&a, "POST", run, &[("host", "netctl:8080"), ("origin", "http://netctl:8080")]).await, 200);
+        assert_eq!(status(&a, "POST", run, &[("host", "netctl:8080")]).await, 200, "scripts send no origin");
+    }
+
+    #[test]
+    fn extreme_ranges() {
+        for (from, to) in [(i64::MIN, i64::MAX), (i64::MAX, i64::MIN), (0, 0)] {
+            let (f, t) = RangeQ { hours: None, from: Some(from), to: Some(to), ifname: None, key: None, days: None }.range();
+            assert!(f < t);
+        }
+    }
 }

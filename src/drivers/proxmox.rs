@@ -163,6 +163,11 @@ impl Proxmox {
     async fn pvesh(&self, cli: &CliOps, args: &str) -> Result<String> {
         cli.target.exec(&format!("{PVESH_FN}\nP {args}")).await
     }
+
+    /// Run a pvesh command that changes something: exactly once, with its error message.
+    async fn pvesh_do(&self, cli: &CliOps, args: &str) -> Result<String> {
+        cli.target.exec(&format!(r#"if [ "$(id -u)" = 0 ]; then pvesh {args} --output-format json; else sudo -n pvesh {args} --output-format json; fi"#)).await
+    }
 }
 
 /// Run pvesh directly (root) or through passwordless sudo.
@@ -610,7 +615,10 @@ impl Proxmox {
                 let all: Value = serde_json::from_str(res.trim()).map_err(|_| anyhow::anyhow!("pvesh didn't run: log in as root, allow \"sudo -n pvesh\", or add an API token"))?;
                 let g = guest_list(&all).into_iter().find(|g| g.id == *id).with_context(|| format!("no VM or container {id}"))?;
                 let kind = if g.kind == "VM" { "qemu" } else { "lxc" };
-                let out = self.pvesh(cli, &format!("create /nodes/{}/{kind}/{id}/status/{op}", g.node)).await?;
+                if g.node.is_empty() || !g.node.chars().all(|c| c.is_ascii_alphanumeric() || "-._".contains(c)) {
+                    bail!("unexpected node name {:?}", g.node);
+                }
+                let out = self.pvesh_do(cli, &format!("create /nodes/{}/{kind}/{id}/status/{op}", g.node)).await?;
                 Ok(ActionResult::ok(format!("{op} {} {id} ({}) on {}: {}", g.kind, g.name, g.node, out.trim().trim_matches('"'))))
             }
             Action::BackupConfig => {
