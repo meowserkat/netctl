@@ -6,6 +6,25 @@ and **Known limitations** so nothing is undocumented.
 
 ---
 
+## 0.0.12 — 2026-12-22
+
+### Added
+- **Windows installer** (`netctl-setup.exe`). Asks for a password, installs netctl as a service that starts with Windows, and adds a dashboard icon. Running a newer one updates in place.
+- **Linux and Raspberry Pi downloads** with an `install.sh` that sets up a systemd service. They run on any 64-bit distribution with systemd.
+- **Automatic releases.** Every new version on `main` is built, its installers tested, and published on GitHub, with download links that always give the newest version.
+- `netctl set-password`, `netctl setup` and `netctl service` (Windows).
+
+### Changed
+- **`NETCTL_TOKEN` is now optional.** Without it, netctl makes a random password on first start and keeps it in `access-token` in the data folder. If the variable is set, it is used as before.
+- `netctl` without a command runs `serve`, so double-clicking the program works.
+- Without `-c`, the installed settings file is used when there is no `netctl.toml` in the current folder.
+- Stopping netctl no longer waits for open browser connections for more than 3 seconds.
+- README rewritten: plain install steps first, reference further down.
+
+### Known limitations
+- The Windows installer isn't code-signed, so Windows shows a warning the first time.
+- No macOS download; build from source there.
+
 ## 0.0.10 — 2026-12-21
 
 ### Changed

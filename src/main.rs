@@ -4,6 +4,8 @@ mod alerts;
 mod config;
 mod crypto;
 mod secrets;
+mod service;
+mod setup;
 mod drivers;
 mod engine;
 mod model;
@@ -20,17 +22,34 @@ use std::path::PathBuf;
 #[derive(Parser)]
 #[command(name = "netctl", version, about = "Control and monitor Cisco, FortiGate, OPNsense, TP-Link and Aruba Instant gear")]
 struct Cli {
-    /// Inventory / configuration file.
-    #[arg(short, long, default_value = "netctl.toml", global = true)]
-    config: PathBuf,
+    /// Inventory / configuration file [default: netctl.toml here, or else the installed one].
+    #[arg(short, long, global = true)]
+    config: Option<PathBuf>,
+    /// Runs `serve` when left out.
     #[command(subcommand)]
-    cmd: Cmd,
+    cmd: Option<Cmd>,
 }
 
 #[derive(Subcommand)]
 enum Cmd {
     /// Run the web dashboard, poller and backup scheduler.
     Serve,
+    /// Create the settings file and dashboard password if they don't exist yet.
+    Setup {
+        /// Folder for the database, encryption key and password.
+        #[arg(long, default_value = "data")]
+        data_dir: PathBuf,
+        /// Let other computers on the network open the dashboard.
+        #[arg(long)]
+        lan: bool,
+    },
+    /// Change the dashboard password (asks for the new one).
+    SetPassword,
+    /// Install or control the Windows service.
+    Service {
+        #[command(subcommand)]
+        cmd: service::ServiceCmd,
+    },
     /// Validate the config and poll every device once, printing a summary.
     Check {
         /// Only this device.
@@ -48,14 +67,51 @@ enum Cmd {
     Exec { device: String, action: String },
 }
 
+fn log_filter() -> tracing_subscriber::EnvFilter {
+    tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "netctl=info".into())
+}
+
+/// Run the dashboard, poller and scheduler until `shutdown` completes.
+async fn run_server(engine: std::sync::Arc<engine::Engine>, token: Option<String>, shutdown: impl Future<Output = ()>) -> Result<()> {
+    let listen = engine.cfg.server.listen.clone();
+    let listener = tokio::net::TcpListener::bind(&listen).await.with_context(|| format!("binding {listen}"))?;
+    engine.spawn_background();
+    tracing::info!("netctl {} listening on http://{listen} ({} devices)", env!("CARGO_PKG_VERSION"), engine.names().len());
+    let app = web::router(web::AppState { engine, token });
+    let (tx, mut rx) = tokio::sync::watch::channel(false);
+    let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+        let _ = rx.wait_for(|stop| *stop).await;
+    });
+    tokio::select! {
+        r = server.into_future() => r?,
+        // Browsers keep connections open, so don't wait for them for long.
+        _ = async {
+            shutdown.await;
+            let _ = tx.send(true);
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        } => {}
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "netctl=info".into()))
-        .init();
     let cli = Cli::parse();
-    let cfg = config::Config::load(&cli.config)?;
-    if let Cmd::Encrypt = cli.cmd {
+    let config_path = cli.config.unwrap_or_else(setup::default_config);
+    let cmd = cli.cmd.unwrap_or(Cmd::Serve);
+    // The service logs to a file, so it sets up logging itself.
+    if let Cmd::Service { cmd } = cmd {
+        return service::command(cmd, config_path);
+    }
+    tracing_subscriber::fmt().with_env_filter(log_filter()).init();
+    if let Cmd::Setup { data_dir, lan } = &cmd {
+        return setup::run(&config_path, data_dir, *lan);
+    }
+    let cfg = config::Config::load(&config_path)?;
+    if let Cmd::SetPassword = cmd {
+        return setup::set_password(&cfg);
+    }
+    if let Cmd::Encrypt = cmd {
         crypto::init(&cfg.server.data_dir)?;
         let mut s = String::new();
         std::io::stdin().read_line(&mut s)?;
@@ -68,27 +124,10 @@ async fn main() -> Result<()> {
     }
     let engine = engine::Engine::new(cfg)?;
 
-    match cli.cmd {
+    match cmd {
         Cmd::Serve => {
-            let token = std::env::var(&engine.cfg.server.api_token_env).ok().filter(|t| !t.is_empty());
-            if token.is_none() && !engine.cfg.server.allow_no_auth {
-                bail!(
-                    "set the {} environment variable to an API token (or allow_no_auth = true for a lab)",
-                    engine.cfg.server.api_token_env
-                );
-            }
-            engine.spawn_background();
-            let app = web::router(web::AppState { engine: engine.clone(), token });
-            let listener = tokio::net::TcpListener::bind(&engine.cfg.server.listen)
-                .await
-                .with_context(|| format!("binding {}", engine.cfg.server.listen))?;
-            tracing::info!(
-                "netctl {} listening on http://{} ({} devices)",
-                env!("CARGO_PKG_VERSION"),
-                engine.cfg.server.listen,
-                engine.names().len()
-            );
-            axum::serve(listener, app).with_graceful_shutdown(async { let _ = tokio::signal::ctrl_c().await; }).await?;
+            let token = setup::access_token(&engine.cfg.server)?;
+            run_server(engine, token, async { let _ = tokio::signal::ctrl_c().await; }).await?;
         }
         Cmd::Check { device } => {
             let names: Vec<String> = match device {
@@ -143,7 +182,7 @@ async fn main() -> Result<()> {
             Some((_, c)) => print!("{c}"),
             None => bail!("no backup #{id}"),
         },
-        Cmd::Encrypt => unreachable!(),
+        Cmd::Encrypt | Cmd::Setup { .. } | Cmd::SetPassword | Cmd::Service { .. } => unreachable!(),
         Cmd::Exec { device, action } => {
             let a: model::Action = serde_json::from_str(&action).context("parsing action JSON")?;
             let r = engine.execute(&device, &a, "cli").await?;
