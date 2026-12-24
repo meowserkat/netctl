@@ -26,7 +26,7 @@ knows. Actions try the vendor API first, then the SSH CLI, then SNMP SET.
 
 ## Features
 
-- **Dashboard:** masonry layout with movable, resizable tiles and widgets (drag the ⠿ handle; the layout is remembered); devices up, ports up, managed APs and switches, clients and active alerts; top devices by traffic with sparklines; device summary (devices, ports, health); an availability map; busiest devices, memory use and top ports; recent alerts, events and syslog.
+- **Dashboard:** masonry layout with movable, resizable tiles and widgets (point at one for its ⠿ and ◂ ▸ controls; the layout is remembered); devices up, ports up, managed APs and switches, clients and active alerts; a 24-hour traffic chart of the busiest devices; top devices by traffic with sparklines; device summary (devices, ports, health); an availability map; busiest devices, memory use and top ports; recent alerts, events and syslog.
 - **Devices page:** grouped by type (network, firewall, wireless, server), filtered by status, OS, version, platform and location, as a basic or detailed list or as a wall of traffic, CPU, memory or temperature graphs.
 - **Syslog:** built-in receiver (`syslog_listen`), searchable Syslog page, and a Syslog tab per device that also reads the device's own log buffer over SSH.
 - **Device pages modelled on LibreNMS:** system details, overall traffic, port summary, 90-day availability, processors, memory pools, storage, temperature/fan/power sensors, PoE, alerts and events on one overview, with CPU, memory and traffic sparklines in the header.

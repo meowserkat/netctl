@@ -63,6 +63,7 @@ const fmtBps = (v) => {
 };
 const fmtPct = (v) => (v == null ? "–" : Math.round(v) + "%");
 const fmtTime = (ts) => (ts ? new Date(ts * 1000).toLocaleString() : "–");
+const timeCell = (ts) => h("span", { class: "nowrap" }, fmtTime(ts));
 const fmtAgo = (ts) => {
   if (!ts) return "never";
   const d = Date.now() / 1000 - ts;
@@ -219,7 +220,9 @@ function sortable(box, storeKey) {
   const saved = JSON.parse(localStorage.getItem(storeKey) || "[]");
   const kids = [...box.children];
   saved.forEach((k) => { const el = kids.find((c) => c.dataset.key === k); if (el) box.append(el); });
-  kids.filter((c) => !saved.includes(c.dataset.key)).forEach((c) => box.append(c));
+  // A widget added since the layout was saved goes first if it is first by default, and
+  // otherwise before the one it precedes by default.
+  if (saved.length) kids.reverse().forEach((c, i) => { if (!saved.includes(c.dataset.key)) box.insertBefore(c, i === kids.length - 1 ? box.firstChild : kids[i - 1] || null); });
   let drag = null;
   const save = () => localStorage.setItem(storeKey, JSON.stringify([...box.children].map((c) => c.dataset.key)));
   for (const el of box.children) {
@@ -256,12 +259,12 @@ function masonry(box) {
 
 // Widget widths: each child of a grid can span 1..all columns. Narrower/wider buttons sit
 // beside the drag handle; widths are saved per widget under `storeKey`. "wide" widgets
-// start at full width.
+// start at full width, "double" ones at two columns.
 function resizable(box, storeKey) {
   const FULL = 99;
   const sizes = JSON.parse(localStorage.getItem(storeKey) || "{}");
   const cols = () => Math.max(1, getComputedStyle(box).gridTemplateColumns.split(" ").filter(Boolean).length);
-  const want = (el) => sizes[el.dataset.key] ?? (el.classList.contains("wide") ? FULL : 1);
+  const want = (el) => sizes[el.dataset.key] ?? (el.classList.contains("wide") ? FULL : el.classList.contains("double") ? 2 : 1);
   const apply = () => {
     const n = cols();
     for (const el of box.children) {
@@ -310,6 +313,32 @@ function columnChooser(cols, storeKey, onChange, defaultHidden = []) {
 // A series with `neg: true` is drawn below the axis (LibreNMS-style in/out mirror);
 // its values stay positive in labels and the tooltip. Gaps in polling break the line.
 // `range` ({hours} or {from, to}) pins the time axis to the chosen period instead of the data's extent.
+// The styling follows EvilCharts: smooth lines with a soft glow over a fading fill, a dotted
+// plot area, a pulse on the newest point and a left-to-right reveal when a page opens.
+let chartId = 0;
+let revealUntil = 0;
+// Fill that fades from `from` opacity at the line to nothing at the axis.
+const fadeFill = (id, color, up, from) => s("linearGradient", { id, x1: 0, x2: 0, y1: up ? 0 : 1, y2: up ? 1 : 0 },
+  s("stop", { offset: "0%", "stop-color": `var(${color})`, "stop-opacity": from }),
+  s("stop", { offset: "100%", "stop-color": `var(${color})`, "stop-opacity": 0 }));
+// Smooth path through [x, y] points. Monotone cubic, so the curve never goes above or below
+// the measured values the way an ordinary spline does.
+function smoothPath(p) {
+  const f = (v) => v.toFixed(1), n = p.length;
+  let d = `M${f(p[0][0])},${f(p[0][1])}`;
+  if (n < 3) return n === 2 ? d + `L${f(p[1][0])},${f(p[1][1])}` : d;
+  const slope = [], m = [];
+  for (let i = 0; i < n - 1; i++) slope.push((p[i + 1][1] - p[i][1]) / Math.max(p[i + 1][0] - p[i][0], 1e-6));
+  for (let i = 0; i < n; i++) {
+    const a = slope[Math.max(i - 1, 0)], b = slope[Math.min(i, n - 2)];
+    m.push(a * b <= 0 ? 0 : (2 * a * b) / (a + b));
+  }
+  for (let i = 0; i < n - 1; i++) {
+    const w = (p[i + 1][0] - p[i][0]) / 3;
+    d += `C${f(p[i][0] + w)},${f(p[i][1] + m[i] * w)} ${f(p[i + 1][0] - w)},${f(p[i + 1][1] - m[i + 1] * w)} ${f(p[i + 1][0])},${f(p[i + 1][1])}`;
+  }
+  return d;
+}
 function lineChart(series, { yFmt = (v) => v, height = 220, yMax = null, mini = false, range = null, empty = "No data yet: graphs fill in after two polls" } = {}) {
   const wrap = h("div", { class: "chart" + (mini ? " mini" : "") });
   if (series.length > 1 && !mini) {
@@ -322,6 +351,7 @@ function lineChart(series, { yFmt = (v) => v, height = 220, yMax = null, mini = 
   const svg = s("svg", { height, role: "img", "aria-label": series.map((x) => x.name).join(", ") + " over time" });
   wrap.append(svg);
   const mirror = series.some((x) => x.neg);
+  const cid = "c" + ++chartId;
   const draw = () => {
     const W = Math.max(svg.clientWidth || wrap.clientWidth || 600, 120), H = height;
     const m = mini ? { l: 2, r: 2, t: 4, b: 4 } : { l: 64, r: 12, t: 10, b: 24 };
@@ -340,7 +370,14 @@ function lineChart(series, { yFmt = (v) => v, height = 220, yMax = null, mini = 
     const x = (t) => m.l + ((t - t0) / Math.max(t1 - t0, 1)) * (W - m.l - m.r);
     const y = (v) => H - m.b - ((v - vmin) / (vmax - vmin)) * (H - m.t - m.b);
     const sv = (sr, v) => (sr.neg ? -v : v);
+    svg.append(s("defs", {},
+      s("pattern", { id: cid + "-dots", width: 16, height: 16, patternUnits: "userSpaceOnUse" }, s("circle", { cx: 2, cy: 2, r: 1, class: "dots" })),
+      s("filter", { id: cid + "-glow", filterUnits: "userSpaceOnUse", x: 0, y: -20, width: W, height: H + 40 },
+        s("feGaussianBlur", { in: "SourceGraphic", stdDeviation: 5, result: "b" }), s("feComponentTransfer", { in: "b", result: "g" }, s("feFuncA", { type: "linear", slope: 0.45 })),
+        s("feMerge", {}, s("feMergeNode", { in: "g" }), s("feMergeNode", { in: "SourceGraphic" }))),
+      ...series.map((sr, i) => fadeFill(`${cid}-${i}`, sr.color, !sr.neg, series.length === 1 || mirror ? 0.32 : 0.16))));
     if (!mini) {
+      svg.append(s("rect", { x: m.l, y: m.t, width: Math.max(W - m.l - m.r, 1), height: Math.max(H - m.t - m.b, 1), fill: `url(#${cid}-dots)` }));
       const steps = mirror ? [-1, -0.5, 0, 0.5, 1] : [0, 0.25, 0.5, 0.75, 1];
       for (const f of steps) {
         const v = mirror ? vmax * f : vmin + (vmax - vmin) * f, yy = y(v);
@@ -360,17 +397,22 @@ function lineChart(series, { yFmt = (v) => v, height = 220, yMax = null, mini = 
     } else {
       svg.append(s("line", { x1: m.l, x2: W - m.r, y1: y(0), y2: y(0), class: "baseline" }));
     }
-    for (const sr of series) {
-      for (const run of runs(sr.points)) {
-        const d = run.map((p, i) => (i ? "L" : "M") + x(p.t).toFixed(1) + "," + y(sv(sr, p.v)).toFixed(1)).join("");
-        if (series.length === 1 || mirror) {
-          const area = d + `L${x(run[run.length - 1].t).toFixed(1)},${y(0)}L${x(run[0].t).toFixed(1)},${y(0)}Z`;
-          svg.append(s("path", { d: area, class: "area", fill: `var(${sr.color})` }));
-        }
-        svg.append(s("path", { d, class: "line", stroke: `var(${sr.color})` }));
-        if (run.length === 1) svg.append(s("circle", { cx: x(run[0].t), cy: y(sv(sr, run[0].v)), r: 2, fill: `var(${sr.color})` }));
+    const plot = s("g", { class: !mini && Date.now() < revealUntil ? "reveal" : null });
+    svg.append(plot);
+    series.forEach((sr, i) => {
+      const all = runs(sr.points);
+      for (const run of all) {
+        const d = smoothPath(run.map((p) => [x(p.t), y(sv(sr, p.v))]));
+        if (run.length === 1) { plot.append(s("circle", { cx: x(run[0].t), cy: y(sv(sr, run[0].v)), r: 2, fill: `var(${sr.color})` })); continue; }
+        plot.append(s("path", { d: d + `L${x(run[run.length - 1].t).toFixed(1)},${y(0)}L${x(run[0].t).toFixed(1)},${y(0)}Z`, class: "area", fill: `url(#${cid}-${i})` }),
+          s("path", { d, class: "line", stroke: `var(${sr.color})`, filter: mini ? null : `url(#${cid}-glow)` }));
       }
-    }
+      const last = sr.points[sr.points.length - 1];
+      if (last && !mini && !range?.from) {
+        const at = { cx: x(last.t), cy: y(sv(sr, last.v)), fill: `var(${sr.color})` };
+        plot.append(s("circle", { ...at, r: 4, class: "ping" }), s("circle", { ...at, r: 4, class: "marker" }));
+      }
+    });
     // hover layer
     const cross = s("line", { y1: m.t, y2: H - m.b, class: "cross", visibility: "hidden" });
     const markers = series.map((sr) => s("circle", { r: mini ? 3 : 4, class: "marker", fill: `var(${sr.color})`, visibility: "hidden" }));
@@ -378,18 +420,21 @@ function lineChart(series, { yFmt = (v) => v, height = 220, yMax = null, mini = 
     const hit = s("rect", { x: m.l, y: 0, width: Math.max(W - m.l - m.r, 1), height: H, fill: "transparent" });
     svg.append(hit);
     const tip = $("#tooltip");
-    const base = series.find((x) => x.points.length)?.points || pts;
+    // Series can come from different devices, polled at slightly different moments, so each one
+    // shows its reading nearest to the crosshair, if it has one within about a poll of it.
+    const base = series.reduce((a, b) => (b.points.length > a.points.length ? b : a)).points;
+    const nearest = (points, t) => points.reduce((a, p) => (!a || Math.abs(p.t - t) < Math.abs(a.t - t) ? p : a), null);
+    const reach = base.length > 1 ? (base[base.length - 1].t - base[0].t) / (base.length - 1) : 1;
     hit.addEventListener("mousemove", (ev) => {
       const rect = svg.getBoundingClientRect();
       const t = t0 + ((ev.clientX - rect.left - m.l) / (W - m.l - m.r)) * (t1 - t0);
-      let best = null;
-      for (const p of base) if (!best || Math.abs(p.t - t) < Math.abs(best.t - t)) best = p;
+      const best = nearest(base, t);
       if (!best) return;
       cross.setAttribute("x1", x(best.t)); cross.setAttribute("x2", x(best.t)); cross.setAttribute("visibility", "visible");
       tip.replaceChildren(h("div", { class: "muted" }, new Date(best.t * 1000).toLocaleString()));
       series.forEach((sr, i) => {
-        const p = sr.points.find((q) => q.t === best.t);
-        if (!p) { markers[i].setAttribute("visibility", "hidden"); return; }
+        const p = nearest(sr.points, best.t);
+        if (!p || Math.abs(p.t - best.t) > reach) { markers[i].setAttribute("visibility", "hidden"); return; }
         markers[i].setAttribute("cx", x(p.t)); markers[i].setAttribute("cy", y(sv(sr, p.v))); markers[i].setAttribute("visibility", "visible");
         const sw = h("span", { class: "sw" });
         sw.style.background = `var(${sr.color})`;
@@ -459,8 +504,10 @@ function sparkline(pairs, { color = "--series-1", fmt = (v) => v, label = "" } =
   if (max <= min) max = min + 1;
   const x = (t) => 1 + ((t - t0) / Math.max(t1 - t0, 1)) * (W - 4);
   const y = (v) => H - 2 - ((v - min) / (max - min)) * (H - 5);
-  const d = pairs.map((p, i) => (i ? "L" : "M") + x(p[0]).toFixed(1) + "," + y(p[1]).toFixed(1)).join("");
-  svg.append(s("path", { d: d + `L${x(t1)},${H - 2}L${x(t0)},${H - 2}Z`, class: "area", fill: `var(${color})` }),
+  const d = smoothPath(pairs.map((p) => [x(p[0]), y(p[1])]));
+  const id = "s" + ++chartId;
+  svg.append(s("defs", {}, fadeFill(id, color, true, 0.35)),
+    s("path", { d: d + `L${x(t1)},${H - 2}L${x(t0)},${H - 2}Z`, class: "area", fill: `url(#${id})` }),
     s("path", { d, class: "line", stroke: `var(${color})` }));
   const dot = s("circle", { r: 3, class: "marker", fill: `var(${color})`, visibility: "hidden" });
   svg.append(dot);
@@ -491,6 +538,25 @@ function usageBar(name, pct, text, { relative = false } = {}) {
       h("span", { class: "ubar-val" }, lvl ? h("span", { class: "flag", "aria-label": "high" }, "!") : null, text || fmtPct(pct))),
     h("div", { class: "ubar-track" }, i));
 }
+// Ring gauge for a share of a total, after EvilCharts' radial chart.
+function ring(pct, color) {
+  const R = 26, len = 2 * Math.PI * R, p = Math.max(0, Math.min(100, pct));
+  // 100% only when it is all of them: 199 of 200 is not "100%"
+  const shown = p === 100 ? 100 : Math.min(99, Math.round(p));
+  return s("svg", { class: "ring", viewBox: "0 0 60 60", role: "img", "aria-label": shown + "%" },
+    s("circle", { class: "track", cx: 30, cy: 30, r: R }),
+    p > 0 ? s("circle", { class: "arc", cx: 30, cy: 30, r: R, stroke: `var(${color})`, transform: "rotate(-90 30 30)", "stroke-dasharray": `${(p / 100) * len} ${len}` }) : null,
+    s("text", { x: 30, y: 34.5 }, shown + "%"));
+}
+// Line icons for the summary tiles.
+const ICONS = {
+  devices: "M4 5h16v6H4zM4 13h16v6H4zM8 8h.01M8 16h.01",
+  ports: "M4 5h16v14H4zM8 19v-5h8v5M9 8v2M12 8v2M15 8v2",
+  managed: "M12 18h.01M8.5 14.5a5 5 0 0 1 7 0M5.5 11a9.5 9.5 0 0 1 13 0M2.5 7.5a14 14 0 0 1 19 0",
+  clients: "M9 11a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7M2.5 20a6.5 6.5 0 0 1 13 0M16 4.3a3.5 3.5 0 0 1 0 6.4M18.5 14.5a6.5 6.5 0 0 1 3 5.5",
+  alerts: "M6 9a6 6 0 0 1 12 0c0 6 2.5 7.5 2.5 7.5h-17S6 15 6 9M10 20.5h4",
+};
+const icon = (name) => s("svg", { viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", "stroke-width": 1.8, "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": "true" }, s("path", { d: ICONS[name] }));
 const usagePct = (u) => (u.total ? (u.used / u.total) * 100 : null);
 
 // ---------------------------------------------------------------- table helper
@@ -572,7 +638,7 @@ function deviceSummary(sum) {
 
 function syslogTable(list, showDevice = true) {
   return table([
-    { label: "Time", sort: (m) => m.id, get: (m) => fmtTime(m.ts) },
+    { label: "Time", sort: (m) => m.id, get: (m) => timeCell(m.ts) },
     { label: "Level", sort: (m) => m.severity, get: (m) => h("span", { class: "sev " + (m.severity <= 3 ? "critical" : m.severity === 4 ? "warning" : m.severity === 5 ? "info" : "") }, m.level) },
     ...(showDevice ? [{ label: "Hostname", sort: (m) => m.device, get: (m) => m.device === m.source ? m.source : h("a", { href: `#/device/${encodeURIComponent(m.device)}/Logs` }, m.device) }] : []),
     { label: "Program", sort: (m) => m.program, get: (m) => m.program },
@@ -691,12 +757,27 @@ async function viewDevices(type) {
   render();
 }
 
+// A device keeps its color in the traffic chart while it is one of the busiest, whatever its rank.
+let trafficSlots = {};
+function trafficColors(names) {
+  const kept = Object.fromEntries(names.filter((n) => trafficSlots[n]).map((n) => [n, trafficSlots[n]]));
+  const free = ["--series-1", "--series-2", "--series-3"].filter((x) => !Object.values(kept).includes(x));
+  for (const n of names) kept[n] ??= free.shift();
+  trafficSlots = kept;
+  return names.map((n) => kept[n]);
+}
+
 // Dashboard, in the spirit of the LibreNMS default dashboard: summary tiles, an
 // availability map, top-N widgets, active alerts and the event log.
 async function viewOverview() {
   setNav("overview");
   const [sum, devs, ports, alerts, slog] = await Promise.all([api("/summary"), api("/devices"), api("/ports"), api("/alerts"), api("/syslog?limit=10")]);
-  const tile = (key, label, value, sub, cls) => h("div", { class: "tile" + (cls ? " " + cls : ""), "data-key": key, "data-title": label }, h("div", { class: "label" }, label), h("div", { class: "value" }, value), sub ? h("div", { class: "sub" }, sub) : null);
+  const chip = (cls, text) => h("span", { class: "chip " + cls }, text);
+  // One summary tile. `of` turns the value into "value / of" with a ring showing the share.
+  const tile = (key, label, value, { of = null, color = "--good", chips = [], cls = "" } = {}) => h("div", { class: "tile " + cls, "data-key": key, "data-title": label },
+    h("div", { class: "tile-head" }, h("span", { class: "tile-icon" }, icon(key)), h("div", { class: "label" }, label)),
+    h("div", { class: "tile-body" }, h("div", { class: "value" }, value, of != null ? h("span", { class: "of" }, " / " + of) : null), of ? ring((value / of) * 100, color) : null),
+    h("div", { class: "sub" }, ...chips));
   // availability map: one tile per device, plus one per AP/switch a controller manages
   const map = h("div", { class: "availmap" });
   for (const d of devs) {
@@ -715,34 +796,48 @@ async function viewOverview() {
   const active = unacked(alerts);
   const crit = active.filter((a) => a.severity === "critical").length;
 
-  // Top devices by traffic, each with its 24-hour sparkline (LibreNMS "Top Devices" widget).
+  // Top devices by traffic, each with its 24-hour sparkline (LibreNMS "Top Devices" widget),
+  // and the three busiest together in one large chart.
   const topDev = devs.filter((d) => d.traffic_bps > 0).sort((a, b) => b.traffic_bps - a.traffic_bps).slice(0, 6);
-  const topDevBox = h("div");
-  topDevBox.replaceChildren(topDev.length ? h("table", { class: "topdev" }, h("tbody", {}, ...topDev.map((d) => {
+  const topDevBox = h("div"), trafficBox = h("div", { class: "traffic-box" });
+  const history = topDev.map((d) => api(`/devices/${encodeURIComponent(d.name)}/sparks?hours=24`).then((sp) => sp.traffic || [], () => []));
+  topDevBox.replaceChildren(topDev.length ? h("table", { class: "topdev" }, h("tbody", {}, ...topDev.map((d, i) => {
     const cell = h("td", {});
-    api(`/devices/${encodeURIComponent(d.name)}/sparks?hours=24`).then((sp) => cell.replaceChildren(sparkline(sp.traffic, { label: d.name, fmt: fmtBps }))).catch(() => {});
+    history[i].then((pairs) => cell.replaceChildren(sparkline(pairs, { label: d.name, fmt: fmtBps })));
     return h("tr", {}, h("td", {}, h("a", { href: `#/device/${encodeURIComponent(d.name)}/Graphs/Traffic` }, d.name)), cell, h("td", { class: "num" }, fmtBps(d.traffic_bps)));
   }))) : h("div", { class: "empty-note" }, "No traffic measured yet."));
+  const busiest = topDev.slice(0, 3);
+  const colors = trafficColors(busiest.map((d) => d.name));
+  Promise.all(history.slice(0, 3)).then((all) => trafficBox.replaceChildren(lineChart(
+    busiest.map((d, i) => ({ name: d.name, color: colors[i], points: all[i].map(([t, v]) => ({ t, v })) })),
+    { yFmt: fmtBps, height: 240, range: { hours: 24 } })));
+  const share = (n, all) => (n === all ? "--good" : n / all >= 0.9 ? "--warning" : "--critical");
   const tiles = h("div", { class: "grid tiles" },
-    tile("devices", "Devices up", `${sum.up} / ${sum.devices}`, sum.down ? `${sum.down} down` : sum.pending ? `${sum.pending} not polled yet` : "all reachable"),
-    tile("ports", "Ports up", `${sum.ports_up} / ${sum.ports}`, `${sum.ports_disabled} disabled`),
-    tile("managed", "Managed APs & switches online", `${sum.managed_online} / ${sum.managed}`),
-    tile("clients", "Clients", sum.clients),
-    tile("alerts", "Active alerts", active.length, (active.length ? `${crit} critical, ${active.length - crit} warning` : "none") + (alerts.length > active.length ? ` · ${alerts.length - active.length} acknowledged` : ""), crit ? "alerting" : ""),
+    tile("devices", "Devices up", sum.up, { of: sum.devices, color: share(sum.up, sum.devices),
+      chips: [sum.down ? chip("critical", `${sum.down} down`) : null, sum.pending ? chip("", `${sum.pending} not polled yet`) : null, sum.devices && sum.up === sum.devices ? chip("ok", "all reachable") : null] }),
+    // unused ports are normal, so this ring is a plain blue rather than a warning
+    tile("ports", "Ports up", sum.ports_up, { of: sum.ports, color: "--series-1", chips: [chip("", `${sum.ports_down} down`), chip("", `${sum.ports_disabled} disabled`)] }),
+    tile("managed", "Managed APs & switches", sum.managed_online, { of: sum.managed, color: share(sum.managed_online, sum.managed),
+      chips: [!sum.managed ? chip("", "none found") : sum.managed_online < sum.managed ? chip("critical", `${sum.managed - sum.managed_online} offline`) : chip("ok", "all online")] }),
+    tile("clients", "Clients", fmtNum(sum.clients), { chips: [chip("", "connected now")] }),
+    tile("alerts", "Active alerts", active.length, { cls: crit ? "alerting" : "",
+      chips: [crit ? chip("critical", `${crit} critical`) : null, active.length > crit ? chip("warning", `${active.length - crit} warning`) : null, active.length ? null : chip("ok", "all clear"),
+        alerts.length > active.length ? chip("", `${alerts.length - active.length} acknowledged`) : null] }),
   );
   // Every widget is one card in a single grid, so any of them can be dragged anywhere.
   const widget = (key, title, size, head, ...kids) => h("div", { class: "card widget" + (size ? " " + size : ""), "data-key": key, "data-title": title },
     h("div", { class: "toolbar" }, h("h2", {}, title), h("span", { class: "spacer" }), ...head), ...kids);
   const dash = h("div", { class: "dash" },
+    topDev.length ? widget("traffic", "Traffic on the busiest devices", "wide", [h("span", { class: "muted small" }, "in + out · last 24 h")], trafficBox) : null,
     widget("toptraffic", "Top devices by traffic", "", [h("span", { class: "muted small" }, "now · last 24 h")], topDevBox),
     widget("summary", "Device summary", "", [h("a", { href: "#/devices" }, "All devices")], deviceSummary(sum)),
     widget("availmap", "Availability map", "wide", [h("span", { class: "muted small" }, `${sum.up} up, ${sum.down} down, ${sum.pending} pending`)], map),
     widget("cpu", "Busiest devices (CPU)", "", [], top(topCpu, (d) => d.facts.cpu_pct, fmtPct, (d) => "#/device/" + encodeURIComponent(d.name))),
     widget("mem", "Memory use", "", [], top(topMem, (d) => d.facts.mem_pct, fmtPct, (d) => "#/device/" + encodeURIComponent(d.name))),
     widget("topports", "Top ports by traffic", "", [], top(topPorts, portTotal, fmtBps, (p) => `#/device/${encodeURIComponent(p.device)}/Ports/${encodeURIComponent(p.name)}`, portMax)),
-    widget("alerts", "Active alerts", "", [h("a", { href: "#/alerts" }, "All alerts")], alertsTable(active.slice(0, 10), true, { compact: true })),
-    widget("events", "Recent events", "", [h("a", { href: "#/events" }, "Event log")], eventsTable(sum.events.slice(0, 8))),
-    widget("syslog", "Syslog", "wide", [h("a", { href: "#/syslog" }, "All syslog")], slog.enabled ? syslogTable(slog.messages, true) : syslogOff(slog)),
+    widget("alerts", "Active alerts", "", [h("a", { href: "#/alerts" }, "All alerts")], alertFeed(active.slice(0, 8))),
+    widget("events", "Recent events", "", [h("a", { href: "#/events" }, "Event log")], eventFeed(sum.events.slice(0, 8))),
+    widget("syslog", "Syslog", "double", [h("a", { href: "#/syslog" }, "All syslog")], slog.enabled ? syslogTable(slog.messages, true) : syslogOff(slog)),
   );
   sortable(tiles, "netctl.dash.tiles");
   sortable(dash, "netctl.dash.widgets");
@@ -750,13 +845,29 @@ async function viewOverview() {
   masonry(dash);
   const reset = h("button", { type: "button", class: "small ghost", onclick: () => { localStorage.removeItem("netctl.dash.tiles"); localStorage.removeItem("netctl.dash.widgets"); localStorage.removeItem("netctl.dash.sizes"); viewOverview(); } }, "Reset layout");
   main().replaceChildren(tiles, dash,
-    h("p", { class: "muted toolbar" }, "netctl " + sum.version, h("span", { class: "spacer" }), h("span", { class: "small" }, "Drag the ⠿ handle to move a tile or widget, and use ◂ ▸ to make a widget narrower or wider. The layout is remembered in this browser."), reset),
+    h("p", { class: "muted toolbar" }, "netctl " + sum.version, h("span", { class: "spacer" }), h("span", { class: "small" }, "Point at a tile or widget for its controls: drag ⠿ to move it, ◂ ▸ to make a widget narrower or wider. The layout is remembered in this browser."), reset),
   );
 }
 
+// Short lists of alerts and events for the dashboard, readable in a widget of any width.
+// A long message is cut after two lines; the full text is in its tooltip and on the full page.
+function feedRow({ severity, device, tab, ts, message, action }) {
+  const cls = { ok: "ok", warning: "warning", critical: "critical" }[severity] || "";
+  return h("div", { class: "feed-row" },
+    h("span", { class: "chip feed-icon " + cls, "aria-hidden": "true" }, { ok: "✓", warning: "!", critical: "✕" }[severity] || "i"),
+    h("div", { class: "feed-main" },
+      h("div", { class: "feed-top" }, h("a", { href: `#/device/${encodeURIComponent(device)}/${tab}` }, device),
+        h("span", { class: "muted small", title: fmtTime(ts) }, `${severity} · ${fmtAgo(ts)}`)),
+      h("div", { class: "feed-msg", title: message }, message)), action);
+}
+const feed = (rows, empty) => rows.length ? h("div", { class: "feed" }, ...rows.map(feedRow)) : h("div", { class: "empty-note" }, empty);
+const alertFeed = (list) => feed(list.map((a) => ({ severity: a.severity, device: a.device, tab: "Alerts", ts: a.since, message: a.message,
+  action: h("button", { type: "button", class: "small", "aria-label": `Acknowledge alert on ${a.device}`, onclick: () => ackAlert(a, true) }, "Ack…") })), "No active alerts.");
+const eventFeed = (list) => feed(list.map((e) => ({ severity: e.severity, device: e.device, tab: "Logs", ts: e.ts, message: e.message })), "No events yet.");
+
 function eventsTable(evs, showDevice = true) {
   return table([
-    { label: "Time", get: (e) => fmtTime(e.ts) },
+    { label: "Time", get: (e) => timeCell(e.ts) },
     { label: "Severity", get: (e) => h("span", { class: "sev " + e.severity }, e.severity) },
     ...(showDevice ? [{ label: "Device", get: (e) => h("a", { href: "#/device/" + encodeURIComponent(e.device) }, e.device) }] : []),
     { label: "Message", get: (e) => e.message },
@@ -777,13 +888,13 @@ async function ackAlert(a, ack) {
   try { await post("/alerts/ack", { device: a.device, key: a.key, ack, note }); toast(ack ? "Alert acknowledged" : "Acknowledgement removed"); route(); }
   catch (e) { toast(e.message, true); }
 }
-function alertsTable(list, showDevice, { actions = true, compact = false } = {}) {
+function alertsTable(list, showDevice, { actions = true } = {}) {
   return table([
     { label: "Severity", sort: (a) => (a.ack_ts ? 2 : a.severity === "critical" ? 0 : 1), get: (a) => h("span", { class: "sev " + (a.ack_ts ? "acked" : a.severity) }, a.ack_ts ? `${a.severity}, acked` : a.severity) },
     ...(showDevice ? [{ label: "Device", sort: (a) => a.device, get: (a) => h("a", { href: `#/device/${encodeURIComponent(a.device)}/Alerts` }, a.device) }] : []),
     { label: "Alert", get: (a) => a.ack_ts ? h("div", {}, a.message, h("div", { class: "muted small" }, `Acknowledged ${fmtAgo(a.ack_ts)} by ${a.ack_by || "web"}` + (a.ack_note ? `: ${a.ack_note}` : ""))) : a.message },
-    { label: "Since", sort: (a) => a.since, get: (a) => h("span", { title: fmtTime(a.since) }, fmtAgo(a.since)) },
-    ...(actions ? [{ label: "", get: (a) => h("button", { type: "button", class: "small", onclick: (e) => { e.stopPropagation(); ackAlert(a, !a.ack_ts); } }, a.ack_ts ? "Unacknowledge" : compact ? "Ack…" : "Acknowledge…") }] : []),
+    { label: "Since", sort: (a) => a.since, get: (a) => h("span", { class: "nowrap", title: fmtTime(a.since) }, fmtAgo(a.since)) },
+    ...(actions ? [{ label: "", get: (a) => h("button", { type: "button", class: "small", onclick: (e) => { e.stopPropagation(); ackAlert(a, !a.ack_ts); } }, a.ack_ts ? "Unacknowledge" : "Acknowledge…") }] : []),
   ], list, { empty: "No active alerts." });
 }
 
@@ -988,7 +1099,7 @@ async function tabOverview(d, body) {
   sortable(left, "netctl.device.left");
   sortable(right, "netctl.device.right");
   body.replaceChildren(h("div", { class: "grid devgrid" }, left, right),
-    h("p", { class: "muted small toolbar" }, h("span", {}, "Drag the ⠿ handle on a box to rearrange this page. The order is kept for every device."), h("span", { class: "spacer" }),
+    h("p", { class: "muted small toolbar" }, h("span", {}, "Point at a box and drag its ⠿ handle to rearrange this page. The order is kept for every device."), h("span", { class: "spacer" }),
       h("button", { type: "button", class: "small ghost", onclick: () => { localStorage.removeItem("netctl.device.left"); localStorage.removeItem("netctl.device.right"); tabOverview(d, body); } }, "Reset layout")));
   await loadCharts();
 }
@@ -1764,7 +1875,7 @@ async function viewAudit() {
   setNav("audit");
   const rows = await api("/audit?limit=500");
   main().replaceChildren(h("div", { class: "card" }, h("h2", {}, "Audit log (every change and command)"), table([
-    { label: "Time", get: (a) => fmtTime(a.ts) },
+    { label: "Time", get: (a) => timeCell(a.ts) },
     { label: "Device", get: (a) => a.device },
     { label: "By", get: (a) => a.actor },
     { label: "Result", get: (a) => status(a.ok ? "up" : "down", a.ok ? "ok" : "failed") },
@@ -1777,6 +1888,7 @@ async function viewAudit() {
 async function route() {
   clearInterval(refreshTimer);
   const page = ++pageNo;
+  revealUntil = Date.now() + 1500;
   $("#tooltip").hidden = true;
   const parts = location.hash.replace(/^#\/?/, "").split("/").map(decodeURIComponent);
   try {

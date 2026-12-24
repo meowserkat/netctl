@@ -6,6 +6,25 @@ and **Known limitations** so nothing is undocumented.
 
 ---
 
+## 0.0.13 — 2026-12-24
+
+### Added
+- **"Traffic on the busiest devices"**, a large 24-hour chart at the top of the dashboard. It can be moved and resized like the other widgets. Saved layouts are kept, with the chart added at the top.
+
+### Changed
+- **New look for the dashboard, tiles and charts**, modeled on BoardUI and EvilCharts, in light and dark.
+  - Tiles have icons, ring gauges for shares, and colored labels for what needs attention.
+  - Charts have smooth lines with a glow and a fading fill, a pulse on the newest point and a see-through tooltip. The curves never go above or below the measured values. Animations are off when the system asks for reduced motion.
+  - Usage bars, tables, buttons, the menu and the device pages match.
+- Active alerts and recent events on the dashboard are lists instead of tables, so long messages wrap instead of being cut off at the widget's edge.
+- The move and resize buttons show when you point at a widget, and always on touch screens.
+- Syslog takes two columns instead of the full width, beside recent events, unless you have resized it.
+- The dashboard fits phone screens.
+
+### Notes
+- Both libraries are for React. Their styling was rebuilt in netctl's own CSS and SVG, so building netctl still needs only Rust. Credits and licenses are in `THIRD-PARTY.md`.
+- The Inter typeface (48 KB) is built in; nothing is loaded from the internet.
+
 ## 0.0.11 — 2026-12-22
 
 A security, bug and performance review. No settings need changing. The first start after the
