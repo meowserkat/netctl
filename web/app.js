@@ -609,9 +609,9 @@ function showLogin() {
   const input = h("input", { type: "password", id: "tok", autocomplete: "current-password" });
   main().replaceChildren(h("div", { class: "card login" },
     h("h1", {}, "Sign in"),
-    h("p", { class: "muted" }, "Enter the API token (the value of NETCTL_TOKEN on the server)."),
+    h("p", { class: "muted" }, "Enter the password chosen when netctl was installed."),
     h("form", { onsubmit: (e) => { e.preventDefault(); localStorage.setItem(tokenKey, input.value.trim()); route(); } },
-      h("label", { for: "tok" }, "API token"), input, h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Sign in")))));
+      h("label", { for: "tok" }, "Password"), input, h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Sign in")))));
   input.focus();
 }
 

@@ -261,6 +261,8 @@ dialog .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top
 .toast.error { background: var(--critical); color: #fff; }
 
 .login { max-width: 380px; margin: 12vh auto; }
+.login input { width: 100%; }
+.login .actions { margin-top: 14px; }
 .sev { display: inline-flex; align-items: center; gap: 5px; }
 .sev::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--axis); }
 .sev.ok::before { background: var(--good); }

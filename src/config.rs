@@ -25,8 +25,8 @@ pub struct ServerConfig {
     pub retention_days: u32,
     /// Days of hourly rollups to keep (long-range graphs and availability).
     pub history_days: u32,
-    /// Env var holding the bearer token required by the HTTP API. If the variable is
-    /// unset the server refuses to start unless `allow_no_auth = true`.
+    /// Env var holding the bearer token required by the HTTP API. If the variable is unset,
+    /// the token in `<data_dir>/access-token` is used (created on first start).
     pub api_token_env: String,
     pub allow_no_auth: bool,
     /// UDP address for the syslog receiver, e.g. "0.0.0.0:514". Off when unset.
