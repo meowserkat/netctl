@@ -6,6 +6,14 @@ and **Known limitations** so nothing is undocumented.
 
 ---
 
+## 0.0.15 — 2026-12-25
+
+### Added
+- **Model, firmware version and serial number of TP-Link switches monitored over SNMP.** The switch tested doesn't give them over SNMP, so netctl reads them with `show system-info` over SSH, when SSH is set up. It does so every 6 hours, not on every poll. If the login fails, it keeps the last answer and tries again after an hour.
+
+### Known limitations
+- After a firmware update on the switch, the old version can show for up to 6 hours, or until netctl restarts.
+
 ## 0.0.14 — 2026-12-25
 
 Fixes from checking 0.0.13 on real Cisco, TP-Link, Proxmox and OPNsense devices.

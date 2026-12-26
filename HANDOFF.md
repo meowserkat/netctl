@@ -10,7 +10,7 @@ version, with known limitations). This file covers why things are the way they a
 ## Current status
 
 - **0.0.14 is released** (2026-12-25) and installed. It has the fixes from checking 0.0.13 on the real devices (see the changelog).
-- **Not released yet:** model, firmware and serial number of TP-Link switches, read over SSH when SNMP does the monitoring.
+- **0.0.15** adds the model, firmware and serial number of TP-Link switches, read over SSH when SNMP does the monitoring. Merging its PR releases it.
 - 42 unit tests. CI also installs, signs in, updates and uninstalls on real Windows and Linux runners.
 - **Seen working on real gear (2026-12-25, source build):**
   - Cisco C9200CX: SNMP, and a complete backup over SSH
