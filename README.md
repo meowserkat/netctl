@@ -9,9 +9,6 @@ server, and you use it in your web browser.
 
 ## Install
 
-> The downloads are private. Sign in to GitHub with an account that was invited to this repository,
-> otherwise the links show "404 Not Found".
-
 | Your computer | Download the newest version |
 |---|---|
 | **Windows** 10, 11 or Server (64-bit) | [**netctl-setup.exe**](https://github.com/meowserkat/claude-projects/releases/download/netctl-latest/netctl-setup.exe) |
@@ -56,7 +53,6 @@ Download the newest version from the same links and install it again the same wa
 
 | Problem | What to do |
 |---|---|
-| The download link says "404 Not Found" | Sign in to GitHub, and accept the invitation to this repository first. |
 | I forgot the password | **Windows:** right-click Start, open **Terminal (Admin)**, and run `& "C:\Program Files\netctl\netctl.exe" set-password`, then `Restart-Service netctl`. **Linux:** run `sudo -u netctl netctl set-password`, then `sudo systemctl restart netctl`. |
 | I want to open the dashboard from another computer or phone | Edit the settings file (below): change `127.0.0.1` to `0.0.0.0`, then restart netctl as above. On Windows, also run setup again so it opens the firewall. Then browse to `http://<IP address of the netctl computer>:8080`. Windows only allows this on networks marked **Private**. |
 | The page doesn't open | Check the log. **Windows:** `C:\ProgramData\netctl\netctl.log`. **Linux:** `sudo journalctl -u netctl -n 50`. |
