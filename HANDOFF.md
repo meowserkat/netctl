@@ -9,8 +9,9 @@ version, with known limitations). This file covers why things are the way they a
 
 ## Current status
 
-- **0.0.14** has the fixes from checking 0.0.13 on the real devices (see the changelog). Merging its PR releases it.
-- 41 unit tests. CI also installs, signs in, updates and uninstalls on real Windows and Linux runners.
+- **0.0.14 is released** (2026-12-25) and installed. It has the fixes from checking 0.0.13 on the real devices (see the changelog).
+- **Not released yet:** model, firmware and serial number of TP-Link switches, read over SSH when SNMP does the monitoring.
+- 42 unit tests. CI also installs, signs in, updates and uninstalls on real Windows and Linux runners.
 - **Seen working on real gear (2026-12-25, source build):**
   - Cisco C9200CX: SNMP, and a complete backup over SSH
   - TP-Link SG2210XMP-M2: SNMP status, ports and traffic, and a complete backup over SSH
@@ -56,10 +57,9 @@ using port 8080, stop it first (`Stop-Service netctl` in an administrator termin
 
 ## Next steps
 
-1. **Update the installed netctl to 0.0.14** and enter the new OPNsense API key there. It keeps its own settings, separate from `netctl\data`.
+1. **Enter the new OPNsense API key in the installed netctl,** if not done. It keeps its own settings, separate from `netctl\data`.
 2. **Take a fresh backup of every device in the installed netctl.** Backups made before 0.0.11 could be incomplete.
-3. Show the model and firmware version of TP-Link switches monitored over SNMP (`show system-info` over SSH has both).
-4. Audit log entries from before 0.0.11 may contain passwords typed in commands. Decide whether to clear them.
+3. Audit log entries from before 0.0.11 may contain passwords typed in commands. Decide whether to clear them.
 
 Known gaps, none requested yet: email/Slack alerts and editable thresholds, user accounts, built-in HTTPS,
 renaming devices, creating or editing firewall rules, layouts saved on the server, a signed Windows

@@ -5,15 +5,22 @@ use super::{CliOps, Driver, unsupported};
 use crate::model::{Action, ActionResult, DeviceFacts, Processor, Snapshot};
 use anyhow::{Result, bail};
 use async_trait::async_trait;
+use std::time::{Duration, Instant};
+
+/// The model and firmware rarely change, so don't log in over SSH for them on every poll.
+const DETAILS_TTL: Duration = Duration::from_secs(6 * 3600);
+const DETAILS_RETRY: Duration = Duration::from_secs(3600);
 
 pub struct TplinkSwitch {
     cli: Option<CliOps>,
     has_snmp: bool,
+    /// When to read the details again, and the last ones read.
+    details: tokio::sync::Mutex<Option<(Instant, DeviceFacts)>>,
 }
 
 impl TplinkSwitch {
     pub fn new(cli: Option<CliOps>, has_snmp: bool) -> Self {
-        TplinkSwitch { cli, has_snmp }
+        TplinkSwitch { cli, has_snmp, details: Default::default() }
     }
 }
 
@@ -34,7 +41,7 @@ pub fn facts_from_system_info(t: &str) -> DeviceFacts {
     DeviceFacts {
         vendor: Some("TP-Link".into()),
         hostname: get(&["device name", "system name"]),
-        description: get(&["device description"]),
+        description: get(&["device description", "system description"]),
         model: get(&["hardware version"]),
         os_version: get(&["firmware version", "software version"]),
         serial: get(&["serial number"]),
@@ -43,7 +50,37 @@ pub fn facts_from_system_info(t: &str) -> DeviceFacts {
     }
 }
 
+/// Only what stays the same between reads: the name and uptime come from SNMP on every poll.
+fn details_from_system_info(t: &str) -> DeviceFacts {
+    let f = facts_from_system_info(t);
+    DeviceFacts { model: f.model, os_version: f.os_version, serial: f.serial, ..Default::default() }
+}
+
 impl TplinkSwitch {
+    /// Model, firmware and serial number, which these switches don't give over SNMP. Empty
+    /// without SSH. A failed login keeps the last answer and is retried later.
+    async fn details(&self) -> DeviceFacts {
+        let Some(cli) = &self.cli else { return Default::default() };
+        let mut cache = self.details.lock().await;
+        if let Some((until, f)) = cache.as_ref() {
+            if Instant::now() < *until {
+                return f.clone();
+            }
+        }
+        let read = async { cli.target.cli(cli.dialect).await?.send("show system-info").await };
+        let (ttl, facts) = match read.await.map(|t| details_from_system_info(&t)) {
+            Ok(f) if f.model.is_some() || f.os_version.is_some() => (DETAILS_TTL, f),
+            other => {
+                if let Err(e) = other {
+                    tracing::debug!("show system-info: {e:#}");
+                }
+                (DETAILS_RETRY, cache.take().map(|(_, f)| f).unwrap_or_default())
+            }
+        };
+        *cache = Some((Instant::now() + ttl, facts.clone()));
+        facts
+    }
+
     /// System info, CPU and memory over one SSH session.
     async fn collect_cli(&self) -> Result<Snapshot> {
         let Some(cli) = &self.cli else { bail!("no monitoring method configured") };
@@ -93,7 +130,8 @@ impl Driver for TplinkSwitch {
     }
     async fn collect(&self) -> Result<Snapshot> {
         if self.has_snmp {
-            return Ok(Snapshot::default());
+            // No source is named, so that a silent SNMP agent still leads to `collect_fallback`.
+            return Ok(Snapshot { facts: self.details().await, ..Default::default() });
         }
         self.collect_cli().await
     }
@@ -123,5 +161,14 @@ mod tests {
         assert_eq!(f.hostname.as_deref(), Some("SW-Office"));
         assert_eq!(f.model.as_deref(), Some("T2600G-28TS 3.0"));
         assert_eq!(f.serial.as_deref(), Some("2201234567890"));
+    }
+
+    #[test]
+    fn details_leave_live_values_to_snmp() {
+        let t = " System Description   - Omada 8-Port 2.5GBASE-T Smart Switch\n System Name          - SG2210XMP-M2\n Hardware Version     - SG2210XMP-M2 1.0\n Software Version     - 1.0.26 Build 20260509 Rel.24803\n Bootloader Version   - TP-Link  BOOTUTIL(v1.0.0)\n Running Time         - 1 day - 0 hour - 0 min - 0 sec\n";
+        let f = details_from_system_info(t);
+        assert_eq!(f.model.as_deref(), Some("SG2210XMP-M2 1.0"));
+        assert_eq!(f.os_version.as_deref(), Some("1.0.26 Build 20260509 Rel.24803"));
+        assert_eq!((f.hostname, f.uptime_secs), (None, None));
     }
 }
