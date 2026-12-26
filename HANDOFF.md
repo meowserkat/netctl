@@ -9,14 +9,16 @@ version, with known limitations). This file covers why things are the way they a
 
 ## Current status
 
-- **0.0.13 is on `main` and released** (2026-12-24). All netctl PRs (10, 11, 12, 16, 18, 22) are merged, and no netctl work is unmerged.
-- 40 unit tests. CI also installs, signs in, updates and uninstalls on real Windows and Linux runners; it passed for 0.0.13.
-- **Seen working on real gear:** SSH and SNMP to a Cisco C9200CX (after 0.0.4), and console commands reaching it.
-- **Changed in response to real-gear reports, never confirmed fixed:**
-  - Cisco "Main Switch" backup, which timed out on `enable` (0.0.4)
-  - TP-Link SG2210XMP-M2 SSH login (0.0.5) and CPU/memory over SSH (0.0.6). It was later reported "reachable", but SNMP was timing out.
-  - Proxmox VM list, with SSH used when the API token gets HTTP 403 (0.0.8 to 0.0.10)
-- **Only tested in a simulated lab:** FortiGate, OPNsense, Omada controller, Aruba Instant, the 0.0.11 security and speed changes, and the 0.0.13 look. The Raspberry Pi build has never run on a Pi.
+- **0.0.14** has the fixes from checking 0.0.13 on the real devices (see the changelog). Merging its PR releases it.
+- 41 unit tests. CI also installs, signs in, updates and uninstalls on real Windows and Linux runners.
+- **Seen working on real gear (2026-12-25, source build):**
+  - Cisco C9200CX: SNMP, and a complete backup over SSH
+  - TP-Link SG2210XMP-M2: SNMP status, ports and traffic, and a complete backup over SSH
+  - Proxmox: API and SSH, all VMs listed, backup
+  - OPNsense 26.7: API, firewall rules listed, backup
+  - Omada EAP772: SNMP
+- **Only tested in a simulated lab:** FortiGate, Omada controller, Aruba Instant, and turning OPNsense rules on or off. The Raspberry Pi build has never run on a Pi.
+- **Not checked on 0.0.13's new look:** light mode, phone size, and graphs with history.
 
 ## Architecture decisions
 
@@ -54,9 +56,9 @@ using port 8080, stop it first (`Stop-Service netctl` in an administrator termin
 
 ## Next steps
 
-1. **Check 0.0.13 on the real devices:** the Cisco backup, the TP-Link status page, the Proxmox VMs tab, and the new look. Fix what shows up.
-2. **Take a fresh backup of every device.** Backups made before 0.0.11 could be incomplete.
-3. Finish device-side setup, if not done: enable SNMP for the TP-Link switch in Omada (needed for its ports and graphs); give the Proxmox token PVEAuditor on `/`, or turn off Privilege Separation.
+1. **Update the installed netctl to 0.0.14** and enter the new OPNsense API key there. It keeps its own settings, separate from `netctl\data`.
+2. **Take a fresh backup of every device in the installed netctl.** Backups made before 0.0.11 could be incomplete.
+3. Show the model and firmware version of TP-Link switches monitored over SNMP (`show system-info` over SSH has both).
 4. Audit log entries from before 0.0.11 may contain passwords typed in commands. Decide whether to clear them.
 
 Known gaps, none requested yet: email/Slack alerts and editable thresholds, user accounts, built-in HTTPS,

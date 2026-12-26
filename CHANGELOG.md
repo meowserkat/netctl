@@ -6,6 +6,22 @@ and **Known limitations** so nothing is undocumented.
 
 ---
 
+## 0.0.14 — 2026-12-25
+
+Fixes from checking 0.0.13 on real Cisco, TP-Link, Proxmox and OPNsense devices.
+
+### Fixed
+- **SNMP timeouts on TP-Link switches.** Asking for 30 rows per request made an SG2210XMP-M2 stop answering SNMP for a minute or more. netctl now asks for 10. On that switch a poll went from 67 to about 5 seconds, and its LLDP neighbor now shows.
+- **False "Real memory at 99%" alert on OPNsense.** FreeBSD reports the memory of running processes as "Real memory", beside the installed RAM. netctl now uses only the installed RAM.
+- An OPNsense backup refused because of the API key said "backup_config is not supported". It now says whether the key isn't accepted or its user lacks a privilege, and so do the other OPNsense API errors.
+
+### Added
+- `RUST_LOG=netctl=trace` logs how long each SNMP request took.
+- The README lists the privileges an OPNsense API user needs.
+
+### Known limitations
+- The page of a TP-Link switch monitored over SNMP doesn't show its model or firmware version.
+
 ## 0.0.13 — 2026-12-24
 
 ### Added

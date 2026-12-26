@@ -88,6 +88,10 @@ pub struct SnmpClient {
     last_good: Mutex<HashMap<&'static str, BTreeMap<u32, SVal>>>,
 }
 
+/// Rows asked for per GETBULK. A TP-Link SG2210XMP-M2 stops answering SNMP for a minute or
+/// more when asked for 30.
+const BULK_ROWS: u32 = 10;
+
 #[derive(Clone, Copy)]
 enum Ask {
     Get,
@@ -194,14 +198,17 @@ impl SnmpClient {
                 match kind {
                     Ask::Get => s.get(&oid).await,
                     Ask::Next if self.is_v1() => s.getnext(&oid).await,
-                    Ask::Next => s.getbulk(&[&oid], 0, 30).await,
+                    Ask::Next => s.getbulk(&[&oid], 0, BULK_ROWS).await,
                 }
                 .map(|pdu| Reply {
                     error_status: pdu.error_status as u32,
                     varbinds: pdu.varbinds.map(|(o, v)| (oid_parts(&o), SVal::from_value(&v))).collect(),
                 })
             };
-            match tokio::time::timeout(self.timeout, fut).await {
+            let started = Instant::now();
+            let answer = tokio::time::timeout(self.timeout, fut).await;
+            tracing::trace!("snmp {} {oid}: {} in {} ms", self.addr, if answer.is_ok() { "answered" } else { "timed out" }, started.elapsed().as_millis());
+            match answer {
                 Ok(Ok(r)) => {
                     *sess = Some(s);
                     return Ok(r);
@@ -711,6 +718,7 @@ impl SnmpClient {
                 _ => {}
             }
         }
+        drop_bsd_real_memory(&mut mem);
         (mem, disks)
     }
 
@@ -966,6 +974,14 @@ fn resolve_opt(s: &Option<Secret>) -> Result<Option<String>> {
     s.as_ref().map(|s| s.resolve()).transpose()
 }
 
+/// On FreeBSD (OPNsense), net-snmp lists "Real memory" beside "Physical memory". It covers only
+/// the memory of running processes, not the installed RAM, and is always nearly full.
+fn drop_bsd_real_memory(mem: &mut Vec<Usage>) {
+    if mem.iter().any(|m| m.name == "Physical memory") {
+        mem.retain(|m| m.name != "Real memory");
+    }
+}
+
 fn vendor_name(ent: u64) -> String {
     match ent {
         9 => "Cisco",
@@ -1119,6 +1135,17 @@ const CDP_DEVICE_PORT: &str = "1.3.6.1.4.1.9.9.23.1.2.1.1.7";
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bsd_real_memory() {
+        let u = |n: &str| Usage { name: n.into(), used: 1, total: 2 };
+        let mut both = vec![u("Physical memory"), u("Real memory")];
+        drop_bsd_real_memory(&mut both);
+        assert_eq!(both.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["Physical memory"]);
+        let mut only = vec![u("Real memory")];
+        drop_bsd_real_memory(&mut only);
+        assert_eq!(only.len(), 1);
+    }
+
     #[test]
     fn version_from_sysdescr() {
         let d = "Cisco IOS Software, C2960X Software (C2960X-UNIVERSALK9-M), Version 15.2(7)E8, RELEASE SOFTWARE (fc3)";

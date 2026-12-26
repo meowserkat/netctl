@@ -12,6 +12,7 @@ pub struct Opnsense {
     http: reqwest::Client,
     base: String,
     creds: Option<(String, String)>,
+    has_ssh: bool,
 }
 
 impl Opnsense {
@@ -20,7 +21,7 @@ impl Opnsense {
             (Some(k), Some(s)) => Some((k.resolve()?, s.resolve()?)),
             _ => None,
         };
-        Ok(Opnsense { http: http_client(cfg, false)?, base: base_url(cfg, 443), creds })
+        Ok(Opnsense { http: http_client(cfg, false)?, base: base_url(cfg, 443), creds, has_ssh: cfg.ssh.is_some() })
     }
 
     fn req(&self, m: reqwest::Method, path: &str) -> Result<reqwest::RequestBuilder> {
@@ -31,7 +32,7 @@ impl Opnsense {
     async fn get(&self, path: &str) -> Result<Value> {
         let r = self.req(reqwest::Method::GET, path)?.send().await?;
         if !r.status().is_success() {
-            bail!("GET /api/{path}: HTTP {}", r.status());
+            bail!("GET /api/{path}: HTTP {}{}", r.status(), auth_hint(r.status()));
         }
         Ok(r.json().await?)
     }
@@ -39,9 +40,18 @@ impl Opnsense {
     async fn post(&self, path: &str, body: Value) -> Result<Value> {
         let r = self.req(reqwest::Method::POST, path)?.json(&body).send().await?;
         if !r.status().is_success() {
-            bail!("POST /api/{path}: HTTP {}", r.status());
+            bail!("POST /api/{path}: HTTP {}{}", r.status(), auth_hint(r.status()));
         }
         Ok(r.json().await.unwrap_or(Value::Null))
+    }
+}
+
+/// What to do about a refused API key; empty for other statuses.
+fn auth_hint(s: reqwest::StatusCode) -> &'static str {
+    match s.as_u16() {
+        401 => ". The firewall doesn't accept the API key: create a new one under System → Access → Users and enter it in this device's settings",
+        403 => ". The API key's user lacks the privilege for this: check it under System → Access → Users",
+        _ => "",
     }
 }
 
@@ -142,6 +152,10 @@ impl Driver for Opnsense {
             }
             Action::BackupConfig => {
                 let r = self.req(reqwest::Method::GET, "core/backup/download/this")?.send().await?;
+                let hint = auth_hint(r.status());
+                if !hint.is_empty() && !self.has_ssh {
+                    bail!("backup: HTTP {}{hint}", r.status());
+                }
                 if !r.status().is_success() {
                     // Older releases lack this endpoint; the SSH fallback can cat /conf/config.xml.
                     return unsupported();
