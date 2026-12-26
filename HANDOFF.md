@@ -5,7 +5,7 @@ Written 2026-12-26 from the "Network Control" project chat. Reference docs are i
 version, with known limitations). This file covers why things are the way they are, and what's left.
 
 **Goal:** one self-hosted Rust app that controls network gear like Cisco DNA Center and shows it like LibreNMS.
-**Repo:** `meowserkat/claude-projects` (private), folder `netctl/`. The other folders are separate apps.
+**Repo:** `meowserkat/claude-projects` (public), folder `netctl/`. The other folders are separate apps.
 
 ## Current status
 
@@ -36,7 +36,7 @@ version, with known limitations). This file covers why things are the way they a
 | SNMP asks for 10 rows per request (`BULK_ROWS` in `src/snmp.rs`) | 30 made a TP-Link SG2210XMP-M2 stop answering SNMP for a minute or more. |
 | TP-Link model and firmware come over SSH, kept for 6 hours | The switch doesn't give them over SNMP, and logging in on every poll is wasteful. |
 | One dashboard password, plain HTTP | Installers listen on this computer only by default. Use a TLS reverse proxy beyond that. |
-| Repo stays private (Anthony's choice, 2026-12-22) | Downloads need a GitHub account invited to the repo. |
+| Repo is public (decided 2026-12-26; replaces the 2026-12-22 choice to keep it private) | Downloads need no GitHub sign-in. |
 
 ## Working rules
 
