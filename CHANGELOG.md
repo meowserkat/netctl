@@ -6,7 +6,9 @@ and **Known limitations** so nothing is undocumented.
 
 ---
 
-## Unreleased
+## 0.0.16 — 2026-12-27
+
+Fixes from an audit of the whole code. After updating, refresh dashboard tabs that were open.
 
 ### Fixed
 - **Passwords in quotes stayed readable in the audit log**, for example `set psksecret "my key"`, and so did the end of a password with a quote or backslash in it. They are now hidden. Entries logged before this version are not changed.
@@ -26,6 +28,12 @@ and **Known limitations** so nothing is undocumented.
 
 ### Changed
 - Removed `futures`, a library netctl didn't use itself.
+
+### Known limitations
+- These fixes were tested with unit tests, not on real devices.
+- A missing Aruba access point is forgotten when netctl restarts, even if it is really down.
+- The end of a password can still show in the audit log if the password isn't in quotes and has a quote directly before `,`, `]`, `}` or `:`.
+- With `allow_no_auth` behind a proxy, a public name such as `netctl.example.com` is refused. Use a password there.
 
 ## 0.0.15 — 2026-12-25
 
