@@ -9,11 +9,11 @@ and **Known limitations** so nothing is undocumented.
 ## Unreleased
 
 ### Fixed
-- **Passwords in quotes stayed readable in the audit log**, for example `set psksecret "my key"`. They are now hidden. Entries logged before this version are not changed.
+- **Passwords in quotes stayed readable in the audit log**, for example `set psksecret "my key"`, and so did the end of a password with a quote or backslash in it. They are now hidden. Entries logged before this version are not changed.
 - **A device going offline no longer marks its other alerts as recovered.** They stay, with their acknowledgement, until a poll shows they are over.
 - **Proxmox backups with missing parts were saved as good.** Now the backup fails and says which part couldn't be read. Nodes that are switched off are marked as offline in the backup. Over SSH, a user who can't read `/etc/pve` gets an error.
 - **Some commands a Cisco switch refused were reported as done**, such as "Command rejected", "Authorization failed" and "% Bad VLAN list".
-- **An Aruba access point that stops working is now shown as offline and raises an alert.** Before, it only disappeared from the list. To drop one you removed for good, open the controller's settings and save them, or restart netctl.
+- **An Aruba access point that stops working is now shown as offline and raises an alert.** Before, it only disappeared from the list. One replaced by another with the same name is dropped. To drop one you removed for good, open the controller's settings and save them, or restart netctl.
 - **VLANs and inventory no longer disappear for 6 hours when a device answers too slowly.** The last known ones stay, and netctl tries again after an hour.
 - **Broken characters in SSH backups**, when a letter such as "é" was split between two network packets. Such a backup also looked changed when it wasn't.
 - Scheduled backups of TP-Link access points and other SSH hosts without a config file no longer log a warning each time.

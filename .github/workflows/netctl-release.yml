@@ -39,7 +39,7 @@ jobs:
           build=true
           # The publish job sets this title last, so it also shows that publishing finished.
           # If GitHub doesn't answer, this stops the job instead of publishing again.
-          latest=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName,name \
+          latest=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 --json tagName,name \
             --jq '.[] | select(.tagName == "netctl-latest").name')
           if [ "$GITHUB_EVENT_NAME" != pull_request ] && [ "$latest" = "netctl (newest version: $version)" ]; then
             build=false
