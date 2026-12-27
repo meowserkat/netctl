@@ -55,7 +55,7 @@ pub fn router(state: AppState) -> Router {
     let api = Router::new()
         .route("/summary", get(summary))
         .route("/devices", get(devices).post(add_device))
-        .route("/devices/test", post(test_device))
+        .route("/test-device", post(test_device))
         .route("/devices/{name}", get(device).put(update_device).delete(delete_device))
         .route("/devices/{name}/settings", get(device_settings))
         .route("/devices/{name}/poll", post(poll))
@@ -119,8 +119,19 @@ async fn auth(State(st): State<AppState>, req: Request, next: Next) -> Response 
     r
 }
 
+/// Whether a Host header names this server by address or by a name that only exists on a
+/// local network. Anyone can point a public name at a private address (DNS rebinding).
+fn is_local_host(host: &str) -> bool {
+    let Ok(a) = host.parse::<axum::http::uri::Authority>() else { return false };
+    let h = a.host().trim_matches(['[', ']']).to_ascii_lowercase();
+    !h.contains('.') || h.parse::<IpAddr>().is_ok() || [".local", ".localhost", ".lan", ".internal", ".home.arpa"].iter().any(|s| h.ends_with(s))
+}
+
 fn authorize(st: &AppState, req: &Request) -> Result<(), ApiError> {
     let hdr = |n: header::HeaderName| req.headers().get(n).and_then(|v| v.to_str().ok());
+    if st.token.is_none() && hdr(header::HOST).is_some_and(|h| !is_local_host(h)) {
+        return Err(ApiError(StatusCode::FORBIDDEN, "without a password, netctl only answers on its IP address or a local name; use one of those, or remove allow_no_auth from netctl.toml".into()));
+    }
     match &st.token {
         Some(tok) => {
             let ip = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip().to_canonical());
@@ -834,6 +845,20 @@ mod tests {
         assert_eq!(status(&a, "POST", run, &[("host", "netctl:8080"), ("origin", "http://evil.example")]).await, 403);
         assert_eq!(status(&a, "POST", run, &[("host", "netctl:8080"), ("origin", "http://netctl:8080")]).await, 200);
         assert_eq!(status(&a, "POST", run, &[("host", "netctl:8080")]).await, 200, "scripts send no origin");
+        let evil = [("host", "evil.example:8080"), ("origin", "http://evil.example:8080")];
+        assert_eq!(status(&a, "POST", run, &evil).await, 403, "a public name pointed at this address");
+        assert_eq!(status(&a, "GET", "/api/devices", &evil[..1]).await, 403);
+        for host in ["127.0.0.1:8080", "[::1]:8080", "localhost:8080", "netctl.home.lan", "10.0.0.5"] {
+            assert_eq!(status(&a, "GET", "/api/devices", &[("host", host)]).await, 200, "{host}");
+        }
+        let a = app("proxy", Some("right"));
+        assert_eq!(status(&a, "GET", "/api/devices", &[("host", "netctl.example.com"), ("authorization", "Bearer right")]).await, 200);
+    }
+
+    #[tokio::test]
+    async fn a_device_can_be_called_test() {
+        let a = app("name", None);
+        assert_eq!(status(&a, "GET", "/api/devices/test", &[]).await, 404, "unknown device, not a wrong method");
     }
 
     #[test]

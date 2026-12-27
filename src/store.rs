@@ -357,7 +357,12 @@ impl Store {
                         }
                     }
                 }
-                let clients = if snap.clients.is_empty() { None } else { Some(snap.clients.len() as i64) };
+                // An empty list can also be a failed request; the access points' own counts tell a real zero.
+                let clients = if snap.clients.is_empty() {
+                    snap.managed.iter().filter_map(|m| m.clients.map(i64::from)).reduce(|a, b| a + b)
+                } else {
+                    Some(snap.clients.len() as i64)
+                };
                 tx.execute(
                     "INSERT INTO dev_samples(device, ts, cpu, mem, clients, up) VALUES (?1, ?2, ?3, ?4, ?5, 1)",
                     params![device, ts, snap.facts.cpu_pct, snap.facts.mem_pct, clients],
@@ -864,13 +869,15 @@ fn restrict_permissions(path: &Path) -> Result<()> {
 
 /// Replace a device's active alert set, logging an event for each alert that starts or
 /// clears. Reachability already has its own events, so `device_down` is silent here.
+/// An unreachable device says nothing about its other alerts, so those stay as they are.
 fn sync_alerts(db: &Connection, ts: i64, device: &str, now_active: &[crate::alerts::Alert]) -> Result<()> {
     let old: Vec<(String, String, String)> = {
         let mut st = db.prepare_cached("SELECT key, severity, message FROM alerts WHERE device=?1")?;
         st.query_map([device], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?
     };
+    let down = now_active.iter().any(|a| a.key == "device_down");
     for (key, _, msg) in &old {
-        if !now_active.iter().any(|a| &a.key == key) {
+        if !down && !now_active.iter().any(|a| &a.key == key) {
             db.execute("DELETE FROM alerts WHERE device=?1 AND key=?2", params![device, key])?;
             if key != "device_down" {
                 ev(db, ts, device, "ok", &format!("recovered: {msg}"))?;
@@ -1045,6 +1052,36 @@ mod tests {
         assert_eq!(r[0].in_bps, 1000.0);
         assert_eq!(r[0].out_bps, 2000.0);
         assert_eq!(r[0].in_pps, 5.0);
+    }
+
+    #[test]
+    fn alerts_survive_an_outage() {
+        let s = tmp();
+        let mut full = Snapshot::default();
+        full.storage.push(crate::model::Usage { name: "flash".into(), used: 96, total: 100 });
+        let recovered = || s.events(None, 50).unwrap().iter().filter(|e| e.message.starts_with("recovered")).count();
+        s.record_poll("sw", &Ok(full.clone())).unwrap();
+        s.ack_alert("sw", "storage:flash", true, "me", "known").unwrap();
+        s.record_poll("sw", &Err(anyhow::anyhow!("timeout"))).unwrap();
+        assert_eq!(s.alerts(None).unwrap().len(), 2, "unreachable is added, the disk alert stays");
+        s.record_poll("sw", &Ok(full)).unwrap();
+        let a = s.alerts(None).unwrap();
+        assert!(a.len() == 1 && a[0].acked());
+        assert_eq!(recovered(), 0);
+        s.record_poll("sw", &Ok(Snapshot::default())).unwrap();
+        assert!(s.alerts(None).unwrap().is_empty());
+        assert_eq!(recovered(), 1);
+    }
+
+    #[test]
+    fn zero_clients_is_not_a_gap() {
+        let s = tmp();
+        let ap = |clients| Snapshot { managed: vec![crate::model::ManagedDevice { clients, ..Default::default() }], ..Default::default() };
+        for (device, snap) in [("quiet", ap(Some(0))), ("unknown", ap(None)), ("switch", Snapshot::default())] {
+            s.record_poll(device, &Ok(snap)).unwrap();
+        }
+        let clients = |d| s.dev_series(d, now() - 60, now() + 60).unwrap()[0].clients;
+        assert_eq!((clients("quiet"), clients("unknown"), clients("switch")), (Some(0.0), None, None));
     }
 
     #[test]

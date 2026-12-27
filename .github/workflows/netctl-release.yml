@@ -1,7 +1,7 @@
 # Builds, tests and publishes the netctl downloads.
 #
 # Pull requests: build and test only.
-# main: also publishes a release when the version in Cargo.toml has none yet, so bumping the
+# main: also publishes a release when netctl-latest isn't the version in Cargo.toml yet, so bumping the
 # version is what publishes. Each version gets two releases with the same files:
 #   netctl-v<version>   kept for good
 #   netctl-latest       replaced every time, so the download links in the README never change
@@ -37,8 +37,11 @@ jobs:
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           build=true
-          if [ "$GITHUB_EVENT_NAME" != pull_request ] &&
-             gh release view "netctl-v$version" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          # The publish job sets this title last, so it also shows that publishing finished.
+          # If GitHub doesn't answer, this stops the job instead of publishing again.
+          latest=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName,name \
+            --jq '.[] | select(.tagName == "netctl-latest").name')
+          if [ "$GITHUB_EVENT_NAME" != pull_request ] && [ "$latest" = "netctl (newest version: $version)" ]; then
             build=false
             echo "netctl $version is already released. Change the version in Cargo.toml to publish a new one."
           fi
@@ -158,8 +161,10 @@ jobs:
 
       - name: Publish
         run: |
-          gh release create "netctl-v$VERSION" dist/* --target "$GITHUB_SHA" --latest=false \
-            --title "netctl $VERSION" --notes-file notes.md
+          # It exists already when an earlier run stopped halfway.
+          gh release view "netctl-v$VERSION" >/dev/null 2>&1 ||
+            gh release create "netctl-v$VERSION" dist/* --target "$GITHUB_SHA" --latest=false \
+              --title "netctl $VERSION" --notes-file notes.md
           if gh release view netctl-latest >/dev/null 2>&1; then
             gh release upload netctl-latest dist/* --clobber
             gh release edit netctl-latest --title "netctl (newest version: $VERSION)" --notes-file notes.md

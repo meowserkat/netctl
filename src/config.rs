@@ -1,5 +1,5 @@
-//! Inventory and server configuration (TOML). Secrets are never written in the file:
-//! each credential field names an environment variable (`*_env`) or a file (`*_file`).
+//! Inventory and server configuration (TOML). A credential field is a
+//! [`Secret`]: it says where to read the secret from, or holds it encrypted.
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};

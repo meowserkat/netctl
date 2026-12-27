@@ -88,14 +88,17 @@ pub fn mask(v: &mut Value) {
 /// audit log. Errs on the side of hiding too much.
 pub fn redact(text: &str) -> String {
     const WORDS: &str = "password|passwd|passphrase|secret|community|psksecret|pre-shared-key|ppk-secret|key-string|private-key|wpa-psk|api[-_]?key|api[-_]?secret|api[-_]?token|access[-_]?token|client[-_]?secret|cipassword";
-    static JSON: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r#"(?i)("[\w-]*(?:{WORDS}|passwd|token)[\w-]*\\?"\s*:\s*\\?")[^"\\]+"#)).unwrap());
+    // A password can hold an escaped quote; JSON_ESC is the same for JSON inside a string.
+    static JSON: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r#"(?i)("[\w-]*(?:{WORDS}|token)[\w-]*"\s*:\s*")(?:[^"\\]|\\.)+"#)).unwrap());
+    static JSON_ESC: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r#"(?i)("[\w-]*(?:{WORDS}|passwd|token)[\w-]*\\?"\s*:\s*\\?")[^"\\]+"#)).unwrap());
     static XML: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"(?i)(<[\w-]*(?:{WORDS})[\w-]*>)[^<]+")).unwrap());
+    // The value is a quoted text, the same with its quotes escaped inside JSON, or one word.
     // "password 7 0822455D", "secret 9 $9$...", "set psksecret ENC abc", "community public RO"
-    static CLI: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r#"(?i)((?:^|[\s"])(?:[\w-]*-)?(?:{WORDS})[ \t:=]+(?:(?:\d{{1,2}}|ENC|sha256|sha512|encrypted)[ \t]+)?)[^\s"\\]+"#)).unwrap());
+    static CLI: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r#"(?i)((?:^|[\s"])(?:[\w-]*-)?(?:{WORDS})[ \t:=]+(?:(?:\d{{1,2}}|ENC|sha256|sha512|encrypted)[ \t]+)?)(?:"(?:[^"\\\n]|\\.)*"?|\\"(?:[^"\\]|\\{{3}}["\\]|\\{{1,2}}[^"\\])*(?:\\")?|[^\s"\\]+)"#)).unwrap());
     static SNMPV3: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b((?:auth[ \t]+(?:md5|sha[\w-]*(?:[ \t]+\d{3})?)|priv[ \t]+(?:des|3des|aes[\w-]*(?:[ \t]+\d{3})?))[ \t]+)\S+").unwrap());
     static KEYS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b((?:tacacs|radius|server)[\w-]*[^\n]*?[ \t]key[ \t]+(?:\d{1,2}[ \t]+)?|crypto isakmp key[ \t]+(?:\d[ \t]+)?)\S+").unwrap());
     let mut out = text.to_string();
-    for re in [&JSON, &XML, &SNMPV3, &KEYS, &CLI] {
+    for re in [&JSON, &JSON_ESC, &XML, &SNMPV3, &KEYS, &CLI] {
         out = re.replace_all(&out, "${1}***").into_owned();
     }
     out
@@ -121,6 +124,12 @@ mod tests {
             (r#"{"type":"push_config","lines":["enable secret topsecret"],"save":true}"#, "topsecret"),
             (r#"{"type":"api_request","body":{"password":"pw123","name":"x"}}"#, "pw123"),
             ("<password>xmlpw</password>", "xmlpw"),
+            (r#"set passwd "hunter2""#, "hunter2"),
+            (r#"set psksecret "my long key""#, "key\""),
+            (r#"set psksecret "a\"tail""#, "tail"),
+            (r#"{"type":"push_config","lines":["set psksecret \"my longkey\""],"save":true}"#, "longkey"),
+            (r#"{"type":"push_config","lines":["set psksecret \"a\\\"tail\""],"save":true}"#, "tail"),
+            (r#"{"type":"api_request","body":{"password":"a\"tail","name":"x"}}"#, "tail"),
         ] {
             let r = redact(line);
             assert!(!r.contains(gone), "{line} -> {r}");
@@ -128,8 +137,14 @@ mod tests {
         }
         let plain = "interface GigabitEthernet1/0/5\n description printer\n switchport access vlan 30";
         assert_eq!(redact(plain), plain);
-        // The action stays readable JSON.
-        serde_json::from_str::<Value>(&redact(r#"{"type":"push_config","lines":["enable secret topsecret"],"save":true}"#)).unwrap();
+        // The action stays readable JSON, and only the password goes.
+        for (lines, left) in [
+            (json!(["enable secret topsecret", "end"]), json!(["enable secret ***", "end"])),
+            (json!(["set psksecret \"my \\\"key\"", "end"]), json!(["set psksecret ***", "end"])),
+        ] {
+            let r = redact(&json!({"lines": lines}).to_string());
+            assert_eq!(serde_json::from_str::<Value>(&r).unwrap(), json!({"lines": left}));
+        }
     }
 
     #[test]

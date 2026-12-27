@@ -184,7 +184,11 @@ impl Engine {
         }
         let node = Arc::new(Node::new(d)?);
         self.nodes.write().unwrap().insert(name.to_string(), node);
-        self.save_app_devices().await?;
+        if let Err(e) = self.save_app_devices().await {
+            // Don't use settings that would be gone after a restart.
+            self.nodes.write().unwrap().insert(name.to_string(), old);
+            return Err(e);
+        }
         self.store.audit(name, "edit device", true, "", actor)?;
         let me = self.clone();
         let n = name.to_string();
@@ -196,9 +200,15 @@ impl Engine {
         if !self.is_app_device(name) {
             bail!("{name} is defined in the config file; remove it there");
         }
+        let old = self.node(name)?;
         self.nodes.write().unwrap().remove(name);
         self.app_devices.write().unwrap().remove(name);
-        self.save_app_devices().await?;
+        if let Err(e) = self.save_app_devices().await {
+            // Don't hide a device that would be back after a restart.
+            self.nodes.write().unwrap().insert(name.to_string(), old);
+            self.app_devices.write().unwrap().insert(name.to_string());
+            return Err(e);
+        }
         self.store.forget(name)?;
         self.store.audit(name, "delete device", true, "", actor)?;
         Ok(())
@@ -488,6 +498,23 @@ mod tests {
         assert!(e.backup_due(&p, None, BackupTry::default(), now));
         // backed up a minute ago -> not due
         assert!(!e.backup_due(&p, Some(now - 60), BackupTry::default(), now));
+    }
+
+    #[tokio::test]
+    async fn a_failed_save_changes_nothing() {
+        let e = engine("save");
+        let dev = |host: &str| serde_json::json!({"name": "sw1", "kind": "snmp", "host": host, "snmp": {"version": "2c"}});
+        let file = e.cfg.server.data_dir.join("devices.toml");
+        e.add_device(dev("192.0.2.1"), "test").await.unwrap();
+        // A folder in its place makes every save fail.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(e.update_device("sw1", dev("192.0.2.2"), "test").await.is_err());
+        assert!(e.delete_device("sw1", "test").await.is_err());
+        assert_eq!(e.node("sw1").unwrap().cfg.host, "192.0.2.1");
+        std::fs::remove_dir(&file).unwrap();
+        e.delete_device("sw1", "test").await.unwrap();
+        assert!(e.node("sw1").is_err());
     }
 
     #[tokio::test]

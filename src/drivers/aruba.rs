@@ -9,6 +9,7 @@ use crate::model::{Action, ActionResult, Client, ManagedDevice, Snapshot};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use tokio::sync::Mutex;
 
 pub struct ArubaInstant {
@@ -17,6 +18,18 @@ pub struct ArubaInstant {
     vc_ip: String,
     creds: Option<(String, String)>,
     sid: Mutex<Option<String>>,
+    /// Every access point listed so far, by serial number.
+    /// shortcut: kept in memory, so a restart (or saving the device) forgets the missing ones; store it if that hides outages.
+    seen: Mutex<BTreeMap<String, ManagedDevice>>,
+}
+
+/// The controller lists only the access points that work. Add the ones seen earlier as offline.
+fn with_missing(seen: &mut BTreeMap<String, ManagedDevice>, listed: Vec<ManagedDevice>) -> Vec<ManagedDevice> {
+    for d in seen.values_mut() {
+        *d = ManagedDevice { online: Some(false), clients: None, cpu_pct: None, uptime: None, ..d.clone() };
+    }
+    seen.extend(listed.into_iter().map(|d| (d.mac.clone().unwrap_or_else(|| d.name.clone()), d)));
+    seen.values().cloned().collect()
 }
 
 impl ArubaInstant {
@@ -31,6 +44,7 @@ impl ArubaInstant {
             vc_ip: cfg.host.clone(),
             creds,
             sid: Mutex::new(None),
+            seen: Default::default(),
         })
     }
 
@@ -146,8 +160,9 @@ impl Driver for ArubaInstant {
         if let Ok(up) = regex::Regex::new(r"(?m)uptime is (.+)$").map(|re| re.captures(&ver).map(|c| c[1].to_string())) {
             snap.facts.uptime_secs = up.and_then(|u| super::cisco::parse_uptime(&u));
         }
+        let mut listed = Vec::new();
         for row in parse_table(&self.show("show aps").await.unwrap_or_default()) {
-            snap.managed.push(ManagedDevice {
+            listed.push(ManagedDevice {
                 name: col(&row, &["Name"]).unwrap_or_default(),
                 ip: col(&row, &["IP Address"]).map(|s| s.trim_end_matches('*').to_string()),
                 kind: Some("ap".into()),
@@ -160,6 +175,15 @@ impl Driver for ArubaInstant {
                 ..Default::default()
             });
         }
+        let mut seen = self.seen.lock().await;
+        // The controller is an access point itself, so an empty list is a failed request.
+        snap.managed = if listed.is_empty() {
+            snap.warnings.push("the access point list couldn't be read; showing the last one".into());
+            seen.values().cloned().collect()
+        } else {
+            with_missing(&mut seen, listed)
+        };
+        drop(seen);
         for row in parse_table(&self.show("show clients").await.unwrap_or_default()) {
             snap.clients.push(Client {
                 mac: col(&row, &["MAC Address"]).unwrap_or_default(),
@@ -202,6 +226,15 @@ impl Driver for ArubaInstant {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn missing_ap_is_offline() {
+        let ap = |n: &str| ManagedDevice { name: n.into(), online: Some(true), clients: Some(3), ..Default::default() };
+        let mut seen = BTreeMap::new();
+        with_missing(&mut seen, vec![ap("lobby"), ap("shop")]);
+        let now = with_missing(&mut seen, vec![ap("lobby")]);
+        assert_eq!(now.iter().map(|d| (d.name.as_str(), d.online, d.clients)).collect::<Vec<_>>(), [("lobby", Some(true), Some(3)), ("shop", Some(false), None)]);
+        assert!(with_missing(&mut seen, vec![ap("lobby"), ap("shop")]).iter().all(|d| d.online == Some(true)));
+    }
     #[test]
     fn table() {
         let t = "\n2 Access Points\n---------------\nName      IP Address   Mode    Clients  Type\n----      ----------   ----    -------  ----\nap-lobby  10.0.0.21*   access  5        515\nap-shop   10.0.0.22    access  12       505\n\n";

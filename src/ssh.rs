@@ -350,7 +350,7 @@ impl SshTarget {
         let ch = h.channel_open_session().await?;
         ch.request_pty(false, "vt100", 511, 200, 0, 0, &[]).await?;
         ch.request_shell(false).await?;
-        let mut cli = Cli { _handle: h, ch, buf: String::new(), timeout: self.timeout(), host_prefix: None };
+        let mut cli = Cli { _handle: h, ch, buf: String::new(), partial: Vec::new(), timeout: self.timeout(), host_prefix: None };
         // Some switches glue a log message onto the first prompt ("sw>#2026-... Login the
         // CLI ..."), so a missing first prompt is not fatal. Login banners can also contain
         // lines that look like prompts. Let the output finish, then press Enter and use the
@@ -442,6 +442,8 @@ pub struct Cli {
     _handle: client::Handle<Handler>,
     ch: russh::Channel<client::Msg>,
     buf: String,
+    /// The start of a character or escape code whose end is still to come.
+    partial: Vec<u8>,
     timeout: Duration,
     /// Start of this device's prompt, learned at login, to tell it from output that looks
     /// like a prompt.
@@ -455,6 +457,7 @@ impl Cli {
 
     /// Read and discard output until the session has been quiet for half a second.
     async fn settle(&mut self) {
+        self.partial.clear();
         while let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(500), self.ch.wait()).await {
             if matches!(msg, ChannelMsg::Close | ChannelMsg::Eof) {
                 break;
@@ -503,8 +506,7 @@ impl Cli {
                     bail!("the device closed the connection; last output: {:?}", crate::secrets::redact(tail(&self.buf, 200)));
                 }
                 Ok(Some(ChannelMsg::Data { data })) | Ok(Some(ChannelMsg::ExtendedData { data, .. })) => {
-                    let text = String::from_utf8_lossy(&data);
-                    self.buf.push_str(&ANSI_RE.replace_all(&text, "").replace('\r', ""));
+                    self.buf.push_str(&decode(&mut self.partial, &data));
                     // Long outputs (configs) can pause; keep the timer generous once data flows.
                     idle = self.timeout.max(Duration::from_secs(30));
                 }
@@ -584,6 +586,24 @@ impl Cli {
     }
 }
 
+/// Plain text of the next piece of output. A piece can end in the middle of a character or
+/// escape code; that part waits in `partial` for the next one.
+fn decode(partial: &mut Vec<u8>, data: &[u8]) -> String {
+    static CUT_ESCAPE: LazyLock<regex::bytes::Regex> = LazyLock::new(|| regex::bytes::Regex::new(r"\x1b(?:\[[0-9;?]*)?$").unwrap());
+    partial.extend_from_slice(data);
+    let end = match CUT_ESCAPE.find(partial) {
+        Some(m) => m.start(),
+        None => {
+            let bad = partial.utf8_chunks().last().map_or(&[][..], |c| c.invalid());
+            let cut = std::str::from_utf8(bad).is_err_and(|e| e.error_len().is_none());
+            partial.len() - if cut { bad.len() } else { 0 }
+        }
+    };
+    let rest = partial.split_off(end);
+    let text = String::from_utf8_lossy(&std::mem::replace(partial, rest)).into_owned();
+    ANSI_RE.replace_all(&text, "").replace('\r', "")
+}
+
 fn tail(s: &str, n: usize) -> &str {
     let mut start = s.len().saturating_sub(n);
     while !s.is_char_boundary(start) {
@@ -594,7 +614,7 @@ fn tail(s: &str, n: usize) -> &str {
 
 pub fn looks_like_error(out: &str) -> bool {
     static ERR: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?mi)^\s*(% ?invalid input|% ?incomplete command|% ?ambiguous command|% ?unknown command|error: |command parse error|command fail|unknown action|invalid command|.*: command not found|.*no such file or directory)").unwrap()
+        Regex::new(r"(?mi)^\s*(% ?invalid input|% ?incomplete command|% ?ambiguous command|% ?unknown command|% ?bad |% ?error|(% ?)?(command )?authorization failed|command rejected:|error: |command parse error|command fail|unknown action|invalid command|.*: command not found|.*no such file or directory)").unwrap()
     });
     ERR.is_match(out)
 }
@@ -610,6 +630,16 @@ mod tests {
         assert!(!PROMPT_RE.is_match("Building configuration..."));
     }
     #[test]
+    fn output_split_anywhere() {
+        let raw = "caf\u{e9} \u{20ac}5 \x1b[1;32mok\x1b[0m\r\nsw1#".as_bytes();
+        for i in 0..=raw.len() {
+            let mut p = Vec::new();
+            let text = decode(&mut p, &raw[..i]) + &decode(&mut p, &raw[i..]);
+            assert_eq!(text, "caf\u{e9} \u{20ac}5 ok\nsw1#", "split at {i}");
+        }
+        assert_eq!(decode(&mut Vec::new(), b"caf\xe9 sw1#"), "caf\u{fffd} sw1#", "not UTF-8: shown, not held back");
+    }
+    #[test]
     fn pager() {
         assert!(MORE_RE.is_match(" --More-- "));
         assert!(MORE_RE.is_match("Press any key to continue (Q to quit)"));
@@ -617,6 +647,9 @@ mod tests {
     #[test]
     fn errors() {
         assert!(looks_like_error("        ^\n% Invalid input detected at '^' marker."));
+        for l in ["Command rejected: Gi1/0/5 not a switching port.", "Command authorization failed.", "% Authorization failed.", "% Bad VLAN list", "%Error opening tftp"] {
+            assert!(looks_like_error(l), "{l}");
+        }
         assert!(!looks_like_error("interface Gi1/0/1\n description uplink"));
     }
     #[test]
