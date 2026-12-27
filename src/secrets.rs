@@ -92,9 +92,10 @@ pub fn redact(text: &str) -> String {
     static JSON: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r#"(?i)("[\w-]*(?:{WORDS}|token)[\w-]*"\s*:\s*")(?:[^"\\]|\\.)+"#)).unwrap());
     static JSON_ESC: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r#"(?i)("[\w-]*(?:{WORDS}|passwd|token)[\w-]*\\?"\s*:\s*\\?")[^"\\]+"#)).unwrap());
     static XML: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"(?i)(<[\w-]*(?:{WORDS})[\w-]*>)[^<]+")).unwrap());
-    // The value is a quoted text, the same with its quotes escaped inside JSON, or one word.
+    // The value is a quoted text, the same with its quotes escaped inside JSON, or one word. A
+    // word can hold quotes and backslashes, but a quote before , ] } or : ends a JSON string.
     // "password 7 0822455D", "secret 9 $9$...", "set psksecret ENC abc", "community public RO"
-    static CLI: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r#"(?i)((?:^|[\s"])(?:[\w-]*-)?(?:{WORDS})[ \t:=]+(?:(?:\d{{1,2}}|ENC|sha256|sha512|encrypted)[ \t]+)?)(?:"(?:[^"\\\n]|\\.)*"?|\\"(?:[^"\\]|\\{{3}}["\\]|\\{{1,2}}[^"\\])*(?:\\")?|[^\s"\\]+)"#)).unwrap());
+    static CLI: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r#"(?i)((?:^|[\s"])(?:[\w-]*-)?(?:{WORDS})[ \t:=]+(?:(?:\d{{1,2}}|ENC|sha256|sha512|encrypted)[ \t]+)?)(?:"(?:[^"\\\n]|\\.)*"?|\\"(?:[^"\\]|\\{{3}}["\\]|\\{{1,2}}[^"\\])*(?:\\")?|'(?:[^'"\\\n]|\\\S)*'|(?:[^\s"\\]|\\[^\s"])(?:[^\s"\\]|\\\S|"[^\s"\\,\]}}:])*)"#)).unwrap());
     static SNMPV3: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b((?:auth[ \t]+(?:md5|sha[\w-]*(?:[ \t]+\d{3})?)|priv[ \t]+(?:des|3des|aes[\w-]*(?:[ \t]+\d{3})?))[ \t]+)\S+").unwrap());
     static KEYS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b((?:tacacs|radius|server)[\w-]*[^\n]*?[ \t]key[ \t]+(?:\d{1,2}[ \t]+)?|crypto isakmp key[ \t]+(?:\d[ \t]+)?)\S+").unwrap());
     let mut out = text.to_string();
@@ -129,6 +130,9 @@ mod tests {
             (r#"set psksecret "a\"tail""#, "tail"),
             (r#"{"type":"push_config","lines":["set psksecret \"my longkey\""],"save":true}"#, "longkey"),
             (r#"{"type":"push_config","lines":["set psksecret \"a\\\"tail\""],"save":true}"#, "tail"),
+            (r"enable secret ab\cdtail", "tail"),
+            (r#"enable secret ab"cdtail"#, "tail"),
+            (r"set psksecret 'my keytail'", "tail"),
             (r#"{"type":"api_request","body":{"password":"a\"tail","name":"x"}}"#, "tail"),
         ] {
             let r = redact(line);
@@ -140,6 +144,10 @@ mod tests {
         // The action stays readable JSON, and only the password goes.
         for (lines, left) in [
             (json!(["enable secret topsecret", "end"]), json!(["enable secret ***", "end"])),
+            (json!(["enable secret ab\\cd", "end"]), json!(["enable secret ***", "end"])),
+            (json!(["enable secret ab\"cd", "end"]), json!(["enable secret ***", "end"])),
+            (json!(["enable secret ab\\", "end"]), json!(["enable secret ***", "end"])),
+            (json!(["set psksecret 'my key'", "end"]), json!(["set psksecret ***", "end"])),
             (json!(["set psksecret \"my \\\"key\"", "end"]), json!(["set psksecret ***", "end"])),
         ] {
             let r = redact(&json!({"lines": lines}).to_string());

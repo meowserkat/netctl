@@ -201,6 +201,10 @@ impl Node {
     }
 }
 
+fn is_missing_file(e: &anyhow::Error) -> bool {
+    format!("{e:#}").to_lowercase().contains("no such file")
+}
+
 /// CLI-based actions shared by every SSH-capable driver.
 #[derive(Clone)]
 pub struct CliOps {
@@ -280,7 +284,7 @@ impl CliOps {
             Action::BackupConfig => {
                 let raw = match self.show(d.running_config()).await {
                     // Only OPNsense and pfSense have this file; other hosts have no config to export.
-                    Err(e) if d == Dialect::Shell && format!("{e:#}").to_lowercase().contains("no such file") => return unsupported(),
+                    Err(e) if d == Dialect::Shell && is_missing_file(&e) => return unsupported(),
                     r => r?,
                 };
                 if raw.trim().len() < 20 {
@@ -391,5 +395,18 @@ pub mod j {
             },
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_missing_file_means_no_config() {
+        let e = |m: &str| anyhow::anyhow!("command exited with status 1: {m}");
+        assert!(is_missing_file(&e("cat: /conf/config.xml: No such file or directory")));
+        assert!(is_missing_file(&e("cat: can't open '/conf/config.xml': No such file or directory")), "busybox");
+        assert!(!is_missing_file(&e("cat: /conf/config.xml: Permission denied")));
     }
 }

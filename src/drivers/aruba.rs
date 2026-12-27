@@ -25,6 +25,8 @@ pub struct ArubaInstant {
 
 /// The controller lists only the access points that work. Add the ones seen earlier as offline.
 fn with_missing(seen: &mut BTreeMap<String, ManagedDevice>, listed: Vec<ManagedDevice>) -> Vec<ManagedDevice> {
+    // A replacement often gets the name of the old one, which is then gone for good.
+    seen.retain(|_, d| !listed.iter().any(|l| l.name == d.name));
     for d in seen.values_mut() {
         *d = ManagedDevice { online: Some(false), clients: None, cpu_pct: None, uptime: None, ..d.clone() };
     }
@@ -234,6 +236,14 @@ mod tests {
         let now = with_missing(&mut seen, vec![ap("lobby")]);
         assert_eq!(now.iter().map(|d| (d.name.as_str(), d.online, d.clients)).collect::<Vec<_>>(), [("lobby", Some(true), Some(3)), ("shop", Some(false), None)]);
         assert!(with_missing(&mut seen, vec![ap("lobby"), ap("shop")]).iter().all(|d| d.online == Some(true)));
+    }
+    #[test]
+    fn replaced_ap_is_not_missing() {
+        let ap = |serial: &str| ManagedDevice { name: "lobby".into(), mac: Some(serial.into()), online: Some(true), ..Default::default() };
+        let mut seen = BTreeMap::new();
+        with_missing(&mut seen, vec![ap("serial A1")]);
+        let now = with_missing(&mut seen, vec![ap("serial B2")]);
+        assert_eq!(now.iter().map(|d| (d.mac.as_deref(), d.online)).collect::<Vec<_>>(), [(Some("serial B2"), Some(true))]);
     }
     #[test]
     fn table() {
