@@ -623,7 +623,7 @@ impl Proxmox {
             }
             Action::BackupConfig => {
                 let text = cli.target.exec(SSH_BACKUP).await?;
-                if text.trim().is_empty() {
+                if !text.contains("==> /etc/pve/") {
                     bail!("nothing readable under /etc/pve (log in as root to back up the configuration)");
                 }
                 Ok(ActionResult::config(text))
@@ -654,26 +654,30 @@ impl Proxmox {
             }
             Action::BackupConfig => {
                 // Cluster, storage, network and every guest's definition, as one JSON document.
+                // A failed request fails the backup; only nodes that are switched off are left out, and marked.
                 let mut doc = serde_json::Map::new();
-                doc.insert("version".into(), self.get("version").await.unwrap_or_default());
-                doc.insert("storage".into(), self.get("storage").await.unwrap_or_default());
-                doc.insert("cluster_options".into(), self.get("cluster/options").await.unwrap_or_default());
+                doc.insert("version".into(), self.get("version").await?);
+                doc.insert("storage".into(), self.get("storage").await?);
+                doc.insert("cluster_options".into(), self.get("cluster/options").await?);
                 let mut nodes = serde_json::Map::new();
+                let mut offline = Vec::new();
                 for (node, up) in self.nodes().await? {
                     if !up {
+                        nodes.insert(node.clone(), json!({"offline": true}));
+                        offline.push(node);
                         continue;
                     }
                     let mut n = serde_json::Map::new();
-                    n.insert("network".into(), self.get(&format!("nodes/{node}/network")).await.unwrap_or_default());
-                    n.insert("dns".into(), self.get(&format!("nodes/{node}/dns")).await.unwrap_or_default());
-                    n.insert("hosts".into(), self.get(&format!("nodes/{node}/hosts")).await.unwrap_or_default());
+                    n.insert("network".into(), self.get(&format!("nodes/{node}/network")).await?);
+                    n.insert("dns".into(), self.get(&format!("nodes/{node}/dns")).await?);
+                    n.insert("hosts".into(), self.get(&format!("nodes/{node}/hosts")).await?);
                     nodes.insert(node, Value::Object(n));
                 }
                 doc.insert("nodes".into(), Value::Object(nodes));
                 let mut guests = serde_json::Map::new();
                 for g in self.guests().await? {
                     let kind = if g.kind == "VM" { "qemu" } else { "lxc" };
-                    let cfg = self.get(&format!("nodes/{}/{kind}/{}/config", g.node, g.id)).await.unwrap_or_default();
+                    let cfg = if offline.contains(&g.node) { Value::Null } else { self.get(&format!("nodes/{}/{kind}/{}/config", g.node, g.id)).await? };
                     guests.insert(g.id.to_string(), json!({"name": g.name, "type": kind, "node": g.node, "config": cfg}));
                 }
                 doc.insert("guests".into(), Value::Object(guests));
@@ -697,6 +701,35 @@ mod tests {
         assert!(!g.template);
         assert!(guest_from(&json!({"type":"storage","storage":"local"})).is_none());
         assert_eq!(pve_version("pve-manager/8.2.4/faa83925c9641325"), "8.2.4");
+    }
+
+    #[tokio::test]
+    async fn backup_is_complete_or_fails() {
+        // pve2 is switched off. `denied` is a path the token may not read.
+        async fn backup(denied: &'static str) -> Result<ActionResult> {
+            let app = axum::Router::new().fallback(move |uri: axum::http::Uri| async move {
+                let path = uri.path().trim_start_matches("/api2/json/").to_string();
+                if path == denied || path.starts_with("nodes/pve2/") {
+                    return Err(axum::http::StatusCode::FORBIDDEN);
+                }
+                Ok(axum::Json(json!({"data": match path.as_str() {
+                    "nodes" => json!([{"node": "pve1", "status": "online"}, {"node": "pve2", "status": "offline"}]),
+                    "cluster/resources" => json!([{"type": "qemu", "vmid": 101, "name": "web", "node": "pve1", "status": "running"}, {"type": "lxc", "vmid": 102, "name": "db", "node": "pve2", "status": "unknown"}]),
+                    _ => json!({"path": path}),
+                }})))
+            });
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", l.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(l, app).await });
+            let p = Proxmox { http: reqwest::Client::new(), base, token: Some("a@pam!t=s".into()), cli: None };
+            p.execute_api(&Action::BackupConfig).await
+        }
+        let doc: Value = serde_json::from_str(&backup("").await.unwrap().config.unwrap()).unwrap();
+        assert_eq!(doc["guests"]["101"]["config"]["path"], "nodes/pve1/qemu/101/config");
+        assert_eq!(doc["nodes"]["pve2"]["offline"], true);
+        for denied in ["storage", "nodes/pve1/dns", "nodes/pve1/qemu/101/config"] {
+            assert!(backup(denied).await.is_err(), "{denied}");
+        }
     }
 
     #[test]

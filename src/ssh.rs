@@ -594,7 +594,7 @@ fn tail(s: &str, n: usize) -> &str {
 
 pub fn looks_like_error(out: &str) -> bool {
     static ERR: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?mi)^\s*(% ?invalid input|% ?incomplete command|% ?ambiguous command|% ?unknown command|error: |command parse error|command fail|unknown action|invalid command|.*: command not found|.*no such file or directory)").unwrap()
+        Regex::new(r"(?mi)^\s*(% ?invalid input|% ?incomplete command|% ?ambiguous command|% ?unknown command|% ?bad |% ?error|(% ?)?(command )?authorization failed|command rejected:|error: |command parse error|command fail|unknown action|invalid command|.*: command not found|.*no such file or directory)").unwrap()
     });
     ERR.is_match(out)
 }
@@ -617,6 +617,9 @@ mod tests {
     #[test]
     fn errors() {
         assert!(looks_like_error("        ^\n% Invalid input detected at '^' marker."));
+        for l in ["Command rejected: Gi1/0/5 not a switching port.", "Command authorization failed.", "% Authorization failed.", "% Bad VLAN list", "%Error opening tftp"] {
+            assert!(looks_like_error(l), "{l}");
+        }
         assert!(!looks_like_error("interface Gi1/0/1\n description uplink"));
     }
     #[test]

@@ -65,7 +65,7 @@ Download the newest version from the same links and install it again the same wa
 | Settings file | `C:\ProgramData\netctl\netctl.toml` | `/etc/netctl/netctl.toml` |
 | Devices, history, backups, encryption key | `C:\ProgramData\netctl\data` | `/var/lib/netctl` |
 
-Only administrators and netctl itself can open these. Copy the whole data folder to back netctl up. All settings are listed in [netctl.example.toml](netctl.example.toml).
+Only administrators and netctl itself can open these. To back netctl up, stop it, copy the whole data folder, and start it again: a copy made while it runs can be damaged. All settings are listed in [netctl.example.toml](netctl.example.toml).
 
 ## Supported gear
 

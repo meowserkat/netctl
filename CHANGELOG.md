@@ -6,6 +6,15 @@ and **Known limitations** so nothing is undocumented.
 
 ---
 
+## Unreleased
+
+### Fixed
+- **Passwords in quotes stayed readable in the audit log**, for example `set psksecret "my key"`. They are now hidden. Entries logged before this version are not changed.
+- **A device going offline no longer marks its other alerts as recovered.** They stay, with their acknowledgement, until a poll shows they are over.
+- **Proxmox backups with missing parts were saved as good.** Now the backup fails and says which part couldn't be read. Nodes that are switched off are marked as offline in the backup. Over SSH, a user who can't read `/etc/pve` gets an error.
+- **Some commands a Cisco switch refused were reported as done**, such as "Command rejected", "Authorization failed" and "% Bad VLAN list".
+- The README now says to stop netctl before copying its data folder.
+
 ## 0.0.15 — 2026-12-25
 
 ### Added
