@@ -2,7 +2,7 @@
 
 > Moved out of `claude-projects` on 2026-12-27. `netctl\data` below is the data folder of the old source copy, `E:\CLAUDE\claude-projects\netctl\data`.
 
-Written 2026-12-26 from the "Network Control" project chat. Reference docs are in
+Written 2026-12-26, updated 2026-12-27, from the "Network Control" project chat. Reference docs are in
 [README.md](README.md) (install, settings, source layout) and [CHANGELOG.md](CHANGELOG.md) (every
 version, with known limitations). This file covers why things are the way they are, and what's left.
 
@@ -11,8 +11,9 @@ version, with known limitations). This file covers why things are the way they a
 
 ## Current status
 
-- **0.0.15 is released and installed** (2026-12-25), and all netctl work is merged. 0.0.14 fixed what checking 0.0.13 on the real devices showed; 0.0.15 added TP-Link model and firmware details.
-- 42 unit tests. CI also installs, signs in, updates and uninstalls on real Windows and Linux runners.
+- **0.0.16 is released and installed** (2026-12-27), and all netctl work is merged. It fixes the findings of a full code audit (PRs 1 and 2; details in the changelog).
+- Anthony backed up all devices in the installed 0.0.16 and reported that every backup worked. The other 0.0.16 fixes have only unit tests, or no test of their own, and haven't been seen on real gear.
+- 53 unit tests. CI also installs, signs in, updates and uninstalls on real Windows and Linux runners.
 - **Seen working on real gear (2026-12-25, source build):**
   - Cisco C9200CX: SNMP, and a complete backup over SSH
   - TP-Link SG2210XMP-M2: SNMP status, ports and traffic, and a complete backup over SSH
@@ -44,6 +45,7 @@ version, with known limitations). This file covers why things are the way they a
 
 - Versions are 0.0.x. Every release gets a `CHANGELOG.md` entry.
 - **Merging a new `version` in `Cargo.toml` to `main` publishes a release** through `.github/workflows/netctl-release.yml`. Update `Cargo.lock` too, because CI builds with `--locked`.
+- If publishing stops halfway, run the workflow again before merging anything else. It publishes until the title of `netctl-latest` shows the version in `Cargo.toml`, so don't edit that title by hand.
 - Work on a branch and open a PR. Anthony merges.
 - Never commit `data/` or `netctl.toml`. Both are gitignored; `data/` holds the encryption key and backups.
 
@@ -62,14 +64,20 @@ using port 8080, stop it first (`Stop-Service netctl` in an administrator termin
 
 1. **In the installed netctl** (it keeps its own settings and history, separate from `netctl\data`):
    - Enter the new OPNsense API key, if not done. An HTTP 401 warning means it's missing.
-   - Take a fresh backup of every device. Backups made before 0.0.11 could be incomplete. The Omada EAP772 can't be backed up.
-   - If data from before 0.0.11 was copied into it, look through its audit log for passwords typed in commands. The log in `netctl\data` was checked and has none.
+   - Backups made before 0.0.11, and Proxmox backups made before 0.0.16, could be incomplete. The Omada EAP772 can't be backed up.
+   - Look through its audit log for passwords in quotes typed in commands: versions before 0.0.16 didn't hide those, and before 0.0.11 none were hidden. The log in `netctl\data` was checked on 2026-12-25 and has none.
 2. **Flaws found in the new look.** Anthony chose to leave them for now (2026-12-25):
    - Pages open partway down: nothing resets the scroll position when switching pages. This is the one real bug.
    - The menu highlights "Overview" when editing a device, and nothing on device pages. Both should highlight "Devices".
    - On phones: the last column of Device summary is cut off by about 15 px, "Reboot…" wraps to its own line, and the widgets' narrower/wider buttons show but do nothing.
    - On phones, the device and VM tables scroll sideways, with the VM power buttons far to the right, and the Graphs tab puts nine previews before the main graph.
    - The "2 years" preview on the Graphs tab sits alone on a second row at some widths.
+3. **Small points left from the audit** (2026-12-27), none urgent:
+   - Two ports with the same name on one device mix their counters.
+   - One slow device delays the whole poll round, which matters only with a short poll interval.
+   - Behind a reverse proxy, 20 wrong passwords block everyone for a minute.
+   - CI runs the unit tests only on Linux, and its actions are pinned by version tag, not by commit.
+   - Unconfirmed: OPNsense may answer "failed" to a rule change while netctl shows success; FortiGate backups may look changed every time; Linux memory alerts may count cache as used.
 
 Known gaps, none requested yet: email/Slack alerts and editable thresholds, user accounts, built-in HTTPS,
 renaming devices, creating or editing firewall rules, layouts saved on the server, a signed Windows
