@@ -1715,7 +1715,7 @@ async function viewDeviceForm(name) {
     testBtn.disabled = true; testBtn.textContent = "Testing…";
     result.replaceChildren(h("p", { class: "muted" }, "Contacting the device…"));
     try {
-      const r = await post("/devices/test" + (name ? "?existing=" + encodeURIComponent(name) : ""), collect());
+      const r = await post("/test-device" + (name ? "?existing=" + encodeURIComponent(name) : ""), collect());
       const sshLine = r.ssh ? h("p", { class: "sev " + (r.ssh.ok ? "ok" : "critical") }, `SSH: ${r.ssh.ok ? "" : "failed: "}${r.ssh.detail}`)
         : h("p", { class: "muted" }, "SSH: not configured.");
       result.replaceChildren(r.ok

@@ -46,12 +46,14 @@ pub struct Node {
     pub driver: Box<dyn Driver>,
     pub snmp: Option<SnmpClient>,
     pub cli: Option<CliOps>,
-    /// Slow-changing SNMP data (inventory, VLANs), refreshed every few hours.
+    /// Slow-changing SNMP data (inventory, VLANs) and when to read it again.
     discovery: tokio::sync::Mutex<Option<(std::time::Instant, Discovery)>>,
 }
 
 type Discovery = (Vec<crate::model::InventoryItem>, Vec<crate::model::Vlan>);
 const DISCOVERY_TTL: Duration = Duration::from_secs(6 * 3600);
+/// Sooner when the device didn't answer everything, but not every poll: it can take minutes.
+const DISCOVERY_RETRY: Duration = Duration::from_secs(3600);
 
 impl Node {
     pub fn new(cfg: DeviceConfig) -> Result<Node> {
@@ -141,13 +143,16 @@ impl Node {
     async fn discovery(&self) -> Discovery {
         let Some(snmp) = &self.snmp else { return Default::default() };
         let mut cache = self.discovery.lock().await;
-        if let Some((at, d)) = cache.as_ref() {
-            if at.elapsed() < DISCOVERY_TTL {
+        if let Some((due, d)) = cache.as_ref() {
+            if std::time::Instant::now() < *due {
                 return d.clone();
             }
         }
-        let d = tokio::time::timeout(Duration::from_secs(120), snmp.discover()).await.unwrap_or_default();
-        *cache = Some((std::time::Instant::now(), d.clone()));
+        let (d, wait) = match tokio::time::timeout(Duration::from_secs(120), snmp.discover()).await {
+            Ok((inv, vlans, all)) => ((inv, vlans), if all { DISCOVERY_TTL } else { DISCOVERY_RETRY }),
+            Err(_) => (cache.take().map(|c| c.1).unwrap_or_default(), DISCOVERY_RETRY),
+        };
+        *cache = Some((std::time::Instant::now() + wait, d.clone()));
         d
     }
 
@@ -273,7 +278,11 @@ impl CliOps {
             }
             Action::PushConfig { lines, save } => self.run(&d.config_block(lines, *save)).await?,
             Action::BackupConfig => {
-                let raw = self.show(d.running_config()).await?;
+                let raw = match self.show(d.running_config()).await {
+                    // Only OPNsense and pfSense have this file; other hosts have no config to export.
+                    Err(e) if d == Dialect::Shell && format!("{e:#}").to_lowercase().contains("no such file") => return unsupported(),
+                    r => r?,
+                };
                 if raw.trim().len() < 20 {
                     bail!("device returned an empty configuration");
                 }

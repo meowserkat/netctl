@@ -301,6 +301,11 @@ impl SnmpClient {
     /// Like `column`, but when the device doesn't answer, use the last answer. For names and
     /// types: a port must not change its name (and start a new history) over a lost packet.
     async fn steady_column(&self, base: &'static str) -> BTreeMap<u32, SVal> {
+        self.steady(base, &mut true).await
+    }
+
+    /// `steady_column` that also clears `answered` when the device didn't answer.
+    async fn steady(&self, base: &'static str, answered: &mut bool) -> BTreeMap<u32, SVal> {
         match self.try_column(base).await {
             Ok(c) => {
                 self.last_good.lock().unwrap().insert(base, c.clone());
@@ -308,6 +313,7 @@ impl SnmpClient {
             }
             Err(e) => {
                 tracing::debug!("walk {base}: {e:#}");
+                *answered = false;
                 self.last_good.lock().unwrap().get(base).cloned().unwrap_or_default()
             }
         }
@@ -640,19 +646,21 @@ impl SnmpClient {
     }
 
     /// Slow-changing data, refreshed every few hours: physical inventory and VLANs.
-    pub async fn discover(&self) -> (Vec<InventoryItem>, Vec<Vlan>) {
+    /// The last value is false when the device didn't answer some of it.
+    pub async fn discover(&self) -> (Vec<InventoryItem>, Vec<Vlan>, bool) {
+        let mut all = true;
         let col = |m: &BTreeMap<u32, SVal>, i: &u32| m.get(i).and_then(|v| v.as_string()).filter(|s| !s.is_empty());
-        let descr = self.column(ENT_DESCR).await;
+        let descr = self.steady(ENT_DESCR, &mut all).await;
         let mut inventory = Vec::new();
         if !descr.is_empty() {
-            let parent = self.column(ENT_CONTAINED_IN).await;
-            let class = self.column(ENT_CLASS).await;
-            let name = self.column(ENT_NAME).await;
-            let hw = self.column(ENT_HW_REV).await;
-            let fw = self.column(ENT_FW_REV).await;
-            let sw = self.column(ENT_SW_REV).await;
-            let serial = self.column(ENT_SERIAL).await;
-            let model = self.column(ENT_MODEL).await;
+            let parent = self.steady(ENT_CONTAINED_IN, &mut all).await;
+            let class = self.steady(ENT_CLASS, &mut all).await;
+            let name = self.steady(ENT_NAME, &mut all).await;
+            let hw = self.steady(ENT_HW_REV, &mut all).await;
+            let fw = self.steady(ENT_FW_REV, &mut all).await;
+            let sw = self.steady(ENT_SW_REV, &mut all).await;
+            let serial = self.steady(ENT_SERIAL, &mut all).await;
+            let model = self.steady(ENT_MODEL, &mut all).await;
             for idx in descr.keys() {
                 inventory.push(InventoryItem {
                     index: *idx,
@@ -669,26 +677,24 @@ impl SnmpClient {
             }
         }
         let mut vlans: Vec<Vlan> = self
-            .walk(DOT1Q_VLAN_NAME)
+            .steady(DOT1Q_VLAN_NAME, &mut all)
             .await
-            .unwrap_or_default()
             .into_iter()
-            .filter_map(|(idx, v)| Some(Vlan { id: *idx.last()? as u16, name: v.as_string().filter(|s| !s.is_empty()) }))
+            .map(|(idx, v)| Vlan { id: idx as u16, name: v.as_string().filter(|s| !s.is_empty()) })
             .collect();
         if vlans.is_empty() {
             // Cisco VTP: index managementDomain.vlanId
             vlans = self
-                .walk(VTP_VLAN_NAME)
+                .steady(VTP_VLAN_NAME, &mut all)
                 .await
-                .unwrap_or_default()
                 .into_iter()
-                .filter_map(|(idx, v)| Some(Vlan { id: *idx.last()? as u16, name: v.as_string().filter(|s| !s.is_empty()) }))
+                .map(|(idx, v)| Vlan { id: idx as u16, name: v.as_string().filter(|s| !s.is_empty()) })
                 .filter(|v| !(1002..=1005).contains(&v.id))
                 .collect();
         }
         vlans.sort_by_key(|v| v.id);
         vlans.dedup_by_key(|v| v.id);
-        (inventory, vlans)
+        (inventory, vlans, all)
     }
 
     /// HOST-RESOURCES storage: RAM -> memory pools, fixed disks / flash -> storage.
@@ -1135,6 +1141,15 @@ const CDP_DEVICE_PORT: &str = "1.3.6.1.4.1.9.9.23.1.2.1.1.7";
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn discovery_keeps_the_last_answer() {
+        // v3 without a user fails before anything is sent, like a device that doesn't answer.
+        let c = SnmpClient::new("127.0.0.1", &toml::from_str("version = '3'").unwrap());
+        c.last_good.lock().unwrap().insert(DOT1Q_VLAN_NAME, BTreeMap::from([(20, SVal::Str(b"office".to_vec()))]));
+        let (_, vlans, all) = c.discover().await;
+        assert_eq!((vlans[0].id, vlans[0].name.as_deref(), all), (20, Some("office"), false));
+    }
+
     #[test]
     fn bsd_real_memory() {
         let u = |n: &str| Usage { name: n.into(), used: 1, total: 2 };
