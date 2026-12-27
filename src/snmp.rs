@@ -49,12 +49,14 @@ impl SVal {
     pub fn as_string(&self) -> Option<String> {
         match self {
             SVal::Str(s) => {
-                let txt = String::from_utf8_lossy(s);
+                // Some agents end a text with zero bytes; Windows does for port names.
+                let text = s.iter().rposition(|b| *b != 0).map_or(&s[..], |i| &s[..=i]);
+                let control = text.iter().any(|b| *b < 0x20 && *b != b'\n' && *b != b'\r' && *b != b'\t');
                 // Binary strings (MAC addresses, chassis ids) render as hex.
-                if s.iter().any(|b| *b < 0x20 && *b != b'\n' && *b != b'\r' && *b != b'\t') {
+                if control || (text.len() < s.len() && std::str::from_utf8(text).is_err()) {
                     Some(hex_mac(s))
                 } else {
-                    Some(txt.trim_end_matches('\0').trim().to_string())
+                    Some(String::from_utf8_lossy(text).trim().to_string())
                 }
             }
             SVal::Int(i) => Some(i.to_string()),
@@ -1148,6 +1150,19 @@ mod tests {
         c.last_good.lock().unwrap().insert(DOT1Q_VLAN_NAME, BTreeMap::from([(20, SVal::Str(b"office".to_vec()))]));
         let (_, vlans, all) = c.discover().await;
         assert_eq!((vlans[0].id, vlans[0].name.as_deref(), all), (20, Some("office"), false));
+    }
+
+    #[test]
+    fn text_or_binary() {
+        for (raw, shown) in [
+            (&b"Intel Ethernet\0"[..], "Intel Ethernet"),
+            (b"Gi1/0/1 ", "Gi1/0/1"),
+            (b"\xbc\x24\x11\x41\x42\x43", "bc:24:11:41:42:43"),
+            (b"\xbc\x24\x31\x41\x42\x00", "bc:24:31:41:42:00"),
+            (b"\0\0\0\0\0\0", "00:00:00:00:00:00"),
+        ] {
+            assert_eq!(SVal::Str(raw.to_vec()).as_string().as_deref(), Some(shown));
+        }
     }
 
     #[test]

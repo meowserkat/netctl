@@ -1,13 +1,13 @@
 # netctl handoff
 
-> Moved to `meowserkat/netctl`. The project is now the repository root; any `netctl/` paths and `claude-projects` references below are from before the move.
+> Moved out of `claude-projects` on 2026-12-27. `netctl\data` below is the data folder of the old source copy, `E:\CLAUDE\claude-projects\netctl\data`.
 
 Written 2026-12-26 from the "Network Control" project chat. Reference docs are in
 [README.md](README.md) (install, settings, source layout) and [CHANGELOG.md](CHANGELOG.md) (every
 version, with known limitations). This file covers why things are the way they are, and what's left.
 
 **Goal:** one self-hosted Rust app that controls network gear like Cisco DNA Center and shows it like LibreNMS.
-**Repo:** `meowserkat/claude-projects` (public), folder `netctl/`. The other folders are separate apps.
+**Repo:** `meowserkat/netctl` (public).
 
 ## Current status
 
@@ -45,12 +45,12 @@ version, with known limitations). This file covers why things are the way they a
 - Versions are 0.0.x. Every release gets a `CHANGELOG.md` entry.
 - **Merging a new `version` in `Cargo.toml` to `main` publishes a release** through `.github/workflows/netctl-release.yml`. Update `Cargo.lock` too, because CI builds with `--locked`.
 - Work on a branch and open a PR. Anthony merges.
-- Never commit `netctl/data/` or `netctl/netctl.toml`. Both are gitignored; `data/` holds the encryption key and backups.
+- Never commit `data/` or `netctl.toml`. Both are gitignored; `data/` holds the encryption key and backups.
 
 Run from source on Windows (PowerShell):
 
 ```powershell
-cd E:\CLAUDE\claude-projects\netctl
+cd E:\CLAUDE\netctl
 cargo test
 cargo run --release -- serve    # uses .\data
 ```

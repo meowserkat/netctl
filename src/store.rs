@@ -357,7 +357,12 @@ impl Store {
                         }
                     }
                 }
-                let clients = if snap.clients.is_empty() { None } else { Some(snap.clients.len() as i64) };
+                // An empty list can also be a failed request; the access points' own counts tell a real zero.
+                let clients = if snap.clients.is_empty() {
+                    snap.managed.iter().filter_map(|m| m.clients.map(i64::from)).reduce(|a, b| a + b)
+                } else {
+                    Some(snap.clients.len() as i64)
+                };
                 tx.execute(
                     "INSERT INTO dev_samples(device, ts, cpu, mem, clients, up) VALUES (?1, ?2, ?3, ?4, ?5, 1)",
                     params![device, ts, snap.facts.cpu_pct, snap.facts.mem_pct, clients],
@@ -1066,6 +1071,17 @@ mod tests {
         s.record_poll("sw", &Ok(Snapshot::default())).unwrap();
         assert!(s.alerts(None).unwrap().is_empty());
         assert_eq!(recovered(), 1);
+    }
+
+    #[test]
+    fn zero_clients_is_not_a_gap() {
+        let s = tmp();
+        let ap = |clients| Snapshot { managed: vec![crate::model::ManagedDevice { clients, ..Default::default() }], ..Default::default() };
+        for (device, snap) in [("quiet", ap(Some(0))), ("unknown", ap(None)), ("switch", Snapshot::default())] {
+            s.record_poll(device, &Ok(snap)).unwrap();
+        }
+        let clients = |d| s.dev_series(d, now() - 60, now() + 60).unwrap()[0].clients;
+        assert_eq!((clients("quiet"), clients("unknown"), clients("switch")), (Some(0.0), None, None));
     }
 
     #[test]

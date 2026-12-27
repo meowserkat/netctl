@@ -19,7 +19,13 @@ and **Known limitations** so nothing is undocumented.
 - Scheduled backups of TP-Link access points and other SSH hosts without a config file no longer log a warning each time.
 - A device named "test" can be opened, edited and deleted.
 - With `allow_no_auth`, a web site could reach netctl by pointing its own name at netctl's address. Without a password, netctl now only answers on its IP address or a local name (no dot, or ending in .local, .lan, .internal or .home.arpa).
+- **The clients graph showed a gap when nobody was connected**, and averages came out too high. It now shows 0.
+- **Names ending in a zero byte were shown as number codes**, such as `49:6e:74:65`. A port that was shown that way gets its real name, so its graphs start again.
+- When the device list can't be saved, for example on a full disk, editing or deleting a device now changes nothing. Before, the change was lost at the next restart.
 - The README now says to stop netctl before copying its data folder.
+
+### Changed
+- Removed `futures`, a library netctl didn't use itself.
 
 ## 0.0.15 — 2026-12-25
 
