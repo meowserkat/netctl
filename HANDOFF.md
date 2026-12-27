@@ -1,5 +1,7 @@
 # netctl handoff
 
+> Moved to `meowserkat/netctl`. The project is now the repository root; any `netctl/` paths and `claude-projects` references below are from before the move.
+
 Written 2026-12-26 from the "Network Control" project chat. Reference docs are in
 [README.md](README.md) (install, settings, source layout) and [CHANGELOG.md](CHANGELOG.md) (every
 version, with known limitations). This file covers why things are the way they are, and what's left.

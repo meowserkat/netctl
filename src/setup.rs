@@ -43,7 +43,7 @@ pub fn write_config(path: &Path, data_dir: &Path, lan: bool) -> Result<()> {
     let data_dir = toml::Value::String(data_dir.display().to_string());
     let text = format!(
         "# netctl settings. Restart netctl after changing this file.\n\
-         # All options: https://github.com/meowserkat/claude-projects/blob/main/netctl/netctl.example.toml\n\n\
+         # All options: https://github.com/meowserkat/netctl/blob/main/netctl.example.toml\n\n\
          [server]\n\
          # 127.0.0.1 = this computer only, 0.0.0.0 = also other computers on the network\n\
          listen = \"{listen}\"\n\

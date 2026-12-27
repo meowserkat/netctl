@@ -11,9 +11,9 @@ server, and you use it in your web browser.
 
 | Your computer | Download the newest version |
 |---|---|
-| **Windows** 10, 11 or Server (64-bit) | [**netctl-setup.exe**](https://github.com/meowserkat/claude-projects/releases/download/netctl-latest/netctl-setup.exe) |
-| **Linux** PC or server (64-bit) | [**netctl-linux-pc.tar.gz**](https://github.com/meowserkat/claude-projects/releases/download/netctl-latest/netctl-linux-pc.tar.gz) |
-| **Raspberry Pi** (64-bit system) | [**netctl-linux-raspberry-pi.tar.gz**](https://github.com/meowserkat/claude-projects/releases/download/netctl-latest/netctl-linux-raspberry-pi.tar.gz) |
+| **Windows** 10, 11 or Server (64-bit) | [**netctl-setup.exe**](https://github.com/meowserkat/netctl/releases/download/netctl-latest/netctl-setup.exe) |
+| **Linux** PC or server (64-bit) | [**netctl-linux-pc.tar.gz**](https://github.com/meowserkat/netctl/releases/download/netctl-latest/netctl-linux-pc.tar.gz) |
+| **Raspberry Pi** (64-bit system) | [**netctl-linux-raspberry-pi.tar.gz**](https://github.com/meowserkat/netctl/releases/download/netctl-latest/netctl-linux-raspberry-pi.tar.gz) |
 
 You don't need anything else. Install it on one computer that stays on and can reach your network gear.
 
@@ -200,7 +200,7 @@ copy everything from the old `data` folder into the installed data folder, and s
 
 **Publishing a new version:** change `version` in `Cargo.toml`, add a section to `CHANGELOG.md`, and merge to
 `main`. GitHub Actions then builds and tests the installers and puts them on the
-[Releases page](https://github.com/meowserkat/claude-projects/releases?q=netctl); the links above always give the newest.
+[Releases page](https://github.com/meowserkat/netctl/releases?q=netctl); the links above always give the newest.
 
 ## Layout
 

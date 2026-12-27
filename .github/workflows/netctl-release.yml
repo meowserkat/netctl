@@ -1,0 +1,169 @@
+# Builds, tests and publishes the netctl downloads.
+#
+# Pull requests: build and test only.
+# main: also publishes a release when the version in Cargo.toml has none yet, so bumping the
+# version is what publishes. Each version gets two releases with the same files:
+#   netctl-v<version>   kept for good
+#   netctl-latest       replaced every time, so the download links in the README never change
+# To run it by hand: Actions tab -> "netctl release" -> Run workflow.
+
+name: netctl release
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: netctl-release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      build: ${{ steps.v.outputs.build }}
+    steps:
+      - uses: actions/checkout@v5
+      - id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          build=true
+          if [ "$GITHUB_EVENT_NAME" != pull_request ] &&
+             gh release view "netctl-v$version" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            build=false
+            echo "netctl $version is already released. Change the version in Cargo.toml to publish a new one."
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+
+  linux:
+    needs: version
+    if: needs.version.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --locked
+
+      # Static (musl) programs run on any distribution. Zig is the C compiler for both processors.
+      - name: Build
+        run: |
+          rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+          python3 -m venv "$RUNNER_TEMP/zig"
+          "$RUNNER_TEMP/zig/bin/pip" install -q ziglang==0.17.1 cargo-zigbuild==0.25.1
+          export PATH="$RUNNER_TEMP/zig/bin:$PATH"
+          cargo zigbuild --release --locked --target x86_64-unknown-linux-musl --target aarch64-unknown-linux-musl
+
+      - name: Package
+        run: |
+          mkdir dist
+          for pair in x86_64:pc aarch64:raspberry-pi; do
+            arch=${pair%%:*}
+            target=$arch-unknown-linux-musl
+            dir=pkg/$arch/netctl
+            mkdir -p "$dir"
+            cp "target/$target/release/netctl" packaging/install.sh README.md CHANGELOG.md THIRD-PARTY.md netctl.example.toml "$dir"
+            chmod +x "$dir/netctl" "$dir/install.sh"
+            tar -C "pkg/$arch" --owner=0 --group=0 -czf "dist/netctl-linux-${pair#*:}.tar.gz" netctl
+          done
+          ls -l dist
+
+      - name: Test the installer
+        run: bash packaging/test-install.sh dist/netctl-linux-pc.tar.gz
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux
+          path: dist/*
+          if-no-files-found: error
+
+  windows:
+    needs: version
+    if: needs.version.outputs.build == 'true'
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Build installer
+        run: |
+          $iscc = Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress | Out-Null }
+          & $iscc /Qp "/DAppVersion=${{ needs.version.outputs.version }}" packaging/installer.iss
+          if ($LASTEXITCODE -ne 0) { throw "installer build failed" }
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item target/installer/netctl-setup.exe dist
+          Compress-Archive target/release/netctl.exe, README.md, CHANGELOG.md, THIRD-PARTY.md, netctl.example.toml dist/netctl-windows-portable.zip
+
+      - name: Test the installer
+        timeout-minutes: 10
+        run: ./packaging/test-install.ps1 dist/netctl-setup.exe
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    needs: [version, linux, windows]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Release notes and checksums
+        run: |
+          (cd dist && sha256sum netctl-* > SHA256SUMS && cat SHA256SUMS)
+          {
+            echo "**Which file do I need?**"
+            echo "- Windows: \`netctl-setup.exe\`. Open it and follow the steps. It also updates an older version."
+            echo "- Linux PC or server: \`netctl-linux-pc.tar.gz\`"
+            echo "- Raspberry Pi and other 64-bit ARM: \`netctl-linux-raspberry-pi.tar.gz\`"
+            echo "- Windows without installing: \`netctl-windows-portable.zip\`"
+            echo
+            echo "[Step-by-step instructions](https://github.com/$GH_REPO/blob/main/README.md#install)"
+            echo
+            # This version's section of the changelog.
+            awk -v v="$VERSION" '/^## /{on = ($2 == v)} on' CHANGELOG.md
+          } > notes.md
+          cat notes.md
+
+      - name: Publish
+        run: |
+          gh release create "netctl-v$VERSION" dist/* --target "$GITHUB_SHA" --latest=false \
+            --title "netctl $VERSION" --notes-file notes.md
+          if gh release view netctl-latest >/dev/null 2>&1; then
+            gh release upload netctl-latest dist/* --clobber
+            gh release edit netctl-latest --title "netctl (newest version: $VERSION)" --notes-file notes.md
+          else
+            gh release create netctl-latest dist/* --target "$GITHUB_SHA" --latest=false \
+              --title "netctl (newest version: $VERSION)" --notes-file notes.md
+          fi
